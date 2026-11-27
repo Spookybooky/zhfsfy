@@ -36,7 +36,7 @@ user_counts = {}
 user_settings = {}
 user_length_mode = {}
 user_with_digits = {} 
-admin_reply_state = {} # Для анонимных ответов: {admin_id: user_id}
+admin_reply_state = {} 
 
 # --- Админы и их режимы ---
 ADMIN_IDS = {6621617827, 8634623610, 7326365411}
@@ -482,25 +482,32 @@ async def handle_count_input(m: types.Message, state: FSMContext):
     await m.answer(f"✅ Запускаю генерацию {req} ников...", reply_markup=get_main_keyboard(user_id))
     await run_generation_for_user(m, req, length_mode, wd)
 
-# ---------- ОЦЕНКА ----------
+# ---------- ОЦЕНКА (ФИКС) ----------
 @dp.message(F.text == "⚖️ Оценка")
 async def eval_menu(m: types.Message, state: FSMContext):
     await m.answer("Отправь мне юзернейм (например, <code>@hollian</code>), и я оценю его от 0 до 10 на основе звучания и похожести на бренд.", parse_mode=ParseMode.HTML)
     await state.set_state(EvalState.waiting_for_username)
 
+# ИСПРАВЛЕНИЕ: Добавлен обработчик, который ловит текст в состоянии EvalState
 @dp.message(EvalState.waiting_for_username)
 async def eval_input(m: types.Message, state: FSMContext):
     username = m.text.strip().replace("@", "")
-    if not username.isalpha() and not username.isalnum():
-        await m.answer("⚠️ Юзернейм должен содержать только буквы и цифры.")
+    
+    # Валидация ввода
+    if not username.isalnum():
+        await m.answer("⚠️ Юзернейм должен содержать только буквы и цифры (без пробелов).")
         return
     
     await state.clear()
+    
+    # 1. Считаем баллы (эвристика)
     score, details = await evaluate_username(username)
     
-    # Проверка статуса (если аккаунт не подключен, просто пропускаем проверку ТГ)
+    # 2. Пытаемся проверить статус в ТГ
     client_name = user_selected_app.get(m.from_user.id, "main")
-    status_text = "Не проверено (аккаунт не подключен)"
+    status_text = "🔘 Не проверено (аккаунт Telethon ещё не подключен)"
+    
+    # Если аккаунт есть в памяти, проверяем
     if client_name in clients:
         is_free, status_text = await check_username_via_tg(username, client_name)
     
