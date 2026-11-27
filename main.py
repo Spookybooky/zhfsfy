@@ -40,9 +40,10 @@ user_length_mode = {}
 ADMIN_IDS = {6621617827, 8634623610, 7326365411}
 admin_test_mode = set()
 admin_user_mode = set()
+SCREENSHOT_RECEIVER_ID = 6621617827  # Твой ID для приема скринов
 
 # --- Каналы и Логи ---
-LOG_CHANNEL_ID = -1005650521549  # Канал для логов
+LOG_CHANNEL_ID = -1005650521549
 REQUIRED_CHANNELS = [
     -1003788328996,
     -1003790642266,
@@ -54,9 +55,9 @@ DAILY_LIMIT = 10
 user_daily_usage = {}
 user_extra_requests = {}
 user_premium = set()
-user_referrals = {}        # user_id -> сколько рефералов привел
-referred_by = {}           # user_id -> кто пригласил
-all_users = set()          # Все, кто писал боту
+user_referrals = {}
+referred_by = {}
+all_users = set()
 
 # --- Цены ---
 PREMIUM_PRICE_STARS = 30
@@ -97,6 +98,9 @@ class TopupState(StatesGroup):
 
 class BroadcastState(StatesGroup):
     waiting_for_message = State()
+
+class ScreenshotState(StatesGroup):
+    waiting_for_screenshot = State()
 # ==========================================
 
 # ---------- Утилиты (JSON) ----------
@@ -216,9 +220,9 @@ async def check_subscriptions(user_id: int) -> bool:
 
 def get_sub_keyboard():
     builder = InlineKeyboardBuilder()
-    builder.button(text="📢 Спонсор 1", url="https://t.me/spookyelitenews")
-    builder.button(text="📢 Спонсор 2", url="https://t.me/+GMHDq5Fij2M5MmFh")
-    builder.button(text="📢 Спонсор 3", url="https://t.me/spookyscripts")
+    builder.button(text="📢 Spooky Elite News", url="https://t.me/spookyelitenews")
+    builder.button(text="📢 Spooky Mod Perexod", url="https://t.me/+GMHDq5Fij2M5MmFh")
+    builder.button(text="📢 Spooky Scripts", url="https://t.me/spookyscripts")
     builder.button(text="✅ Проверить подписку", callback_data="check_sub")
     builder.adjust(1)
     return builder.as_markup()
@@ -229,14 +233,17 @@ def get_reply_keyboard(user_id: int):
         builder.row(KeyboardButton(text="5 букв"), KeyboardButton(text="6-7 букв"))
         builder.row(KeyboardButton(text="9-12 букв"), KeyboardButton(text="🛠 Админ-панель"))
         builder.row(KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Рефералы"))
-        builder.row(KeyboardButton(text="⚙️ Приложение"), KeyboardButton(text="⚙️ Настройки"))
+        builder.row(KeyboardButton(text="📝 Задания"), KeyboardButton(text="⚙️ Приложение"))
+        builder.row(KeyboardButton(text="⚙️ Настройки"))
     elif is_premium(user_id):
         builder.row(KeyboardButton(text="5 букв"), KeyboardButton(text="6-7 букв"))
         builder.row(KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Рефералы"))
+        builder.row(KeyboardButton(text="📝 Задания"))
         builder.row(KeyboardButton(text="💎 Premium активен"))
     else:
         builder.row(KeyboardButton(text="5 букв 🔒"), KeyboardButton(text="6-7 букв"))
         builder.row(KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Рефералы"))
+        builder.row(KeyboardButton(text="📝 Задания"))
         builder.row(KeyboardButton(text="💎 Купить Premium"))
     return builder.as_markup(resize_keyboard=True)
 
@@ -749,10 +756,8 @@ async def check_sub_callback(callback: types.CallbackQuery):
         await callback.answer("❌ Ты подписался не на все каналы! Попробуй ещё раз.", show_alert=True)
         return
     
-    # Выдача реферального бонуса, если юзер пришел по ссылке
     if user_id in referred_by:
         ref_id = referred_by[user_id]
-        # Проверка, чтобы не начислить дважды
         if user_id not in [u for u in referred_by if referred_by[u] == ref_id and u in all_users]: 
             user_extra_requests[ref_id] = user_extra_requests.get(ref_id, 0) + 2
             user_referrals[ref_id] = user_referrals.get(ref_id, 0) + 1
@@ -797,12 +802,107 @@ async def reflinks_menu(m: types.Message):
     )
     await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_reply_keyboard(user_id))
 
+# ---------- ЗАДАНИЯ (TikTok) ----------
+@dp.message(F.text == "📝 Задания")
+async def tasks_menu(m: types.Message):
+    text = (
+        "📝 <b>Задания за запросы</b>\n\n"
+        "Выполняй простые задания и получай дополнительные запросы!\n\n"
+        "🎯 <b>Задание: Реклама в TikTok</b>\n"
+        "💰 <b>Награда:</b> +5 запросов\n\n"
+        "📋 <b>Инструкция:</b>\n"
+        "1️⃣ Заходим в TikTok и нажимаем поиск\n"
+        "2️⃣ Вводим одно из этих слов (нажми, чтобы скопировать):\n"
+        "<code>Генератор юзернеймов</code>\n"
+        "<code>Генератор username tg</code>\n\n"
+        "3️⃣ Заходим в комментарии под видео и пишем один из вариантов:\n"
+        "<code>Генерировал тут @spookyelitebot</code>\n"
+        "<code>Лучший генератор юзеров @spookyelitebot</code>\n\n"
+        "⚠️ <b>Условия:</b>\n"
+        "• Писать только под <b>новыми</b> и <b>популярными</b> видео\n"
+        "• Желательно туда, где <b>мало другой рекламы</b>\n"
+        "• Скриншот должен быть чётким и видно твой комментарий\n\n"
+        "📸 <b>Как сдать:</b>\n"
+        "Сделай скриншот своего комментария и отправь его сюда.\n\n"
+        "⏳ <b>Проверка:</b> от 1 часа до 24 часов. Как только модератор проверит — запросы придут автоматически!"
+    )
+    builder = InlineKeyboardBuilder()
+    builder.button(text="📸 Отправить скриншот", callback_data="send_task_screenshot")
+    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
+
+@dp.callback_query(F.data == "send_task_screenshot")
+async def ask_for_screenshot(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.answer(
+        "📸 <b>Отправь скриншот сюда!</b>\n\n"
+        "Просто прикрепи фото к сообщению и отправь. Модератор проверит его в ближайшее время.",
+        reply_markup=types.ReplyKeyboardRemove(),
+        parse_mode=ParseMode.HTML
+    )
+    await state.set_state(ScreenshotState.waiting_for_screenshot)
+    await callback.answer()
+
+@dp.message(ScreenshotState.waiting_for_screenshot, F.photo | F.document)
+async def handle_screenshot(m: types.Message, state: FSMContext):
+    user_id = m.from_user.id
+    try:
+        await m.copy_to(chat_id=SCREENSHOT_RECEIVER_ID)
+        await bot.send_message(
+            SCREENSHOT_RECEIVER_ID, 
+            f"📥 <b>Новый скриншот на проверку!</b>\n"
+            f"👤 От: @{m.from_user.username or 'без юзернейма'} (ID: <code>{user_id}</code>)\n\n"
+            f"Чтобы начислить награду, отправь:\n"
+            f"<code>/add_bonus {user_id} 5</code>",
+            parse_mode=ParseMode.HTML
+        )
+    except Exception as e:
+        print(f"Ошибка пересылки скрина: {e}")
+        
+    try:
+        await m.copy_to(chat_id=LOG_CHANNEL_ID)
+    except Exception:
+        pass
+
+    await state.clear()
+    await m.answer(
+        "✅ <b>Скриншот получен!</b>\n\n"
+        "Он отправлен на проверку модератору. Обычно это занимает от 1 до 24 часов.\n"
+        "Ожидай начисления запросов!",
+        reply_markup=get_reply_keyboard(user_id),
+        parse_mode=ParseMode.HTML
+    )
+
+@dp.message(ScreenshotState.waiting_for_screenshot)
+async def handle_screenshot_wrong(m: types.Message):
+    await m.answer("⚠️ Пожалуйста, отправь именно фото (скриншот).")
+
+@dp.message(Command("add_bonus"))
+async def add_bonus_cmd(m: types.Message):
+    if not is_admin(m.from_user.id):
+        return
+    args = m.text.split()
+    if len(args) != 3:
+        await m.answer("⚠️ Использование: <code>/add_bonus ID КОЛИЧЕСТВО</code>", parse_mode=ParseMode.HTML)
+        return
+    try:
+        target_id = int(args[1])
+        amount = int(args[2])
+    except ValueError:
+        await m.answer("⚠️ ID и количество должны быть числами.")
+        return
+    user_extra_requests[target_id] = user_extra_requests.get(target_id, 0) + amount
+    save_state()
+    await m.answer(f"✅ Пользователю <code>{target_id}</code> начислено <b>+{amount}</b> запросов.", parse_mode=ParseMode.HTML)
+    try:
+        await bot.send_message(target_id, f"🎁 <b>Бонус за активность!</b>\n\nТвой скриншот проверен, тебе начислено <b>+{amount} запросов</b>.", reply_markup=get_reply_keyboard(target_id), parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+
 # ---------- ОСТАЛЬНЫЕ ОБРАБОТЧИКИ ----------
 async def handle_text(m: types.Message, state: FSMContext):
     text = m.text
     user_id = m.from_user.id
     
-    if text in ["👤 Профиль", "🎁 Рефералы"]:
+    if text in ["👤 Профиль", "🎁 Рефералы", "📝 Задания"]:
         return
 
     if text in ["5 букв", "5 букв 🔒"]:
