@@ -36,9 +36,13 @@ user_settings = {}
 account_checks = {name: 0 for name in ["main", "acc_1", "acc_2", "acc_3", "acc_4", "acc_5"]}
 MAX_CHECKS_PER_ACC = 200
 
+# Имена для кнопок. Если имени нет - будет использоваться технический ключ (acc_2)
 all_accounts_data = {
-    "main": {"API_ID": API_ID, "API_HASH": API_HASH, "PHONE": PHONE},
-    **ACCOUNTS
+    "main": {"API_ID": API_ID, "API_HASH": API_HASH, "PHONE": PHONE, "NAME": "Main"},
+    "acc_1": {"API_ID": ACCOUNTS["acc_1"]["API_ID"], "API_HASH": ACCOUNTS["acc_1"]["API_HASH"], "PHONE": ACCOUNTS["acc_1"]["PHONE"], "NAME": "Scrtyb"},
+    "acc_2": {"API_ID": ACCOUNTS["acc_2"]["API_ID"], "API_HASH": ACCOUNTS["acc_2"]["API_HASH"], "PHONE": ACCOUNTS["acc_2"]["PHONE"]},
+    "acc_3": {"API_ID": ACCOUNTS["acc_3"]["API_ID"], "API_HASH": ACCOUNTS["acc_3"]["API_HASH"], "PHONE": ACCOUNTS["acc_3"]["PHONE"], "NAME": "Rluon"},
+    "acc_4": {"API_ID": ACCOUNTS["acc_4"]["API_ID"], "API_HASH": ACCOUNTS["acc_4"]["API_HASH"], "PHONE": ACCOUNTS["acc_4"]["PHONE"], "NAME": "Ванек"},
 }
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -296,10 +300,13 @@ async def process_manual_check(message: types.Message):
 # --- Меню выбора аккаунта ---
 async def show_app_selection(message: types.Message):
     builder = InlineKeyboardBuilder()
-    for name in all_accounts_data.keys():
+    for name, data in all_accounts_data.items():
+        # Берем имя из "NAME". Если его нет - будет использовать техническое имя (acc_2)
+        display_name = data.get("NAME", name)
+        
         current_mark = "✅ " if name == user_selected_app.get(message.from_user.id, "main") else ""
         checks_left = MAX_CHECKS_PER_ACC - account_checks.get(name, 0)
-        builder.button(text=f"{current_mark}{name} ({checks_left}/200)", callback_data=f"set_app_{name}")
+        builder.button(text=f"{current_mark}{display_name} ({checks_left}/200)", callback_data=f"set_app_{name}")
     
     await message.answer("Выбери аккаунт для проверки:", reply_markup=builder.as_markup())
 
@@ -307,8 +314,12 @@ async def show_app_selection(message: types.Message):
 async def set_app_callback(callback: types.CallbackQuery):
     app_name = callback.data.replace("set_app_", "")
     user_selected_app[callback.from_user.id] = app_name
+    
+    # Показываем красивое имя в сообщении
+    display_name = all_accounts_data.get(app_name, {}).get("NAME", app_name)
     checks_left = MAX_CHECKS_PER_ACC - account_checks.get(app_name, 0)
-    await callback.message.edit_text(f"✅ Выбран аккаунт: <b>{app_name}</b>\n📉 Осталось проверок: {checks_left}/200", parse_mode=ParseMode.HTML)
+    
+    await callback.message.edit_text(f"✅ Выбран аккаунт: <b>{display_name}</b>\n📉 Осталось проверок: {checks_left}/200", parse_mode=ParseMode.HTML)
     await callback.answer()
 
 # --- Настройки ---
