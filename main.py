@@ -31,13 +31,11 @@ user_selected_app = {}
 user_prompts = {}
 user_counts = {}
 user_settings = {}
-user_length_mode = {} # Запоминаем длину, выбранную на 1 этапе
+user_length_mode = {} 
 
-# Учет проверок по аккаунтам
 account_checks = {name: 0 for name in ["main", "acc_1", "acc_2", "acc_3", "acc_4", "acc_5"]}
 MAX_CHECKS_PER_ACC = 200
 
-# Имена для кнопок. Main теперь Scrtyb.
 all_accounts_data = {
     "main": {"API_ID": API_ID, "API_HASH": API_HASH, "PHONE": PHONE, "NAME": "Scrtyb"},
     "acc_1": {"API_ID": ACCOUNTS["acc_1"]["API_ID"], "API_HASH": ACCOUNTS["acc_1"]["API_HASH"], "PHONE": ACCOUNTS["acc_1"]["PHONE"], "NAME": "Acc_1"},
@@ -48,7 +46,6 @@ all_accounts_data = {
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# --- Состояния (FSM) ---
 class PromptState(StatesGroup):
     waiting_for_prompt = State()
 
@@ -58,7 +55,6 @@ class AddAccState(StatesGroup):
     waiting_for_phone = State()
     waiting_for_code = State()
 
-# --- Клавиатуры ---
 def get_reply_keyboard():
     builder = ReplyKeyboardBuilder()
     builder.row(KeyboardButton(text="5 букв"), KeyboardButton(text="6-7 букв"))
@@ -67,14 +63,12 @@ def get_reply_keyboard():
     return builder.as_markup(resize_keyboard=True)
 
 def get_count_keyboard():
-    """Клавиатура для 2-го этапа: выбор количества"""
     builder = ReplyKeyboardBuilder()
     builder.row(KeyboardButton(text="10"), KeyboardButton(text="30"), KeyboardButton(text="50"))
     builder.row(KeyboardButton(text="100"), KeyboardButton(text="200"))
     builder.row(KeyboardButton(text="🔙 Назад"))
     return builder.as_markup(resize_keyboard=True)
 
-# --- Ленивое подключение аккаунта ---
 async def get_client(client_name: str, message: types.Message = None) -> TelegramClient:
     global clients
     if client_name in clients:
@@ -121,7 +115,6 @@ async def get_client(client_name: str, message: types.Message = None) -> Telegra
         await client.disconnect()
         return None
 
-# --- Проверка юзернейма ---
 async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, str]:
     global account_checks
     if account_checks.get(client_name, 0) >= MAX_CHECKS_PER_ACC:
@@ -152,7 +145,6 @@ async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, 
     except Exception as e:
         return False, f"🚨 @{username} — ошибка ({type(e).__name__})"
 
-# --- Генерация через нейросеть ---
 async def generate_nicks(prompt: str) -> str:
     try:
         reply = llmf.chat(prompt, model="fast", temperature=0.9, max_tokens=4000)
@@ -161,7 +153,6 @@ async def generate_nicks(prompt: str) -> str:
         print(f"[ОШИБКА llmf] {e}")
         return ""
 
-# --- Подготовка промта ---
 def build_prompt(user_id: int, count: int, length_mode: str, start_letter: str = 'a') -> str:
     length_rule = {"len_5": "5", "len_6_7": "6 или 7", "len_9_12": "9-12"}.get(length_mode, "5-12")
     nonce = random.randint(100000, 999999)
@@ -184,18 +175,17 @@ def build_prompt(user_id: int, count: int, length_mode: str, start_letter: str =
         f"ЖЁСТКИЕ ОГРАНИЧЕНИЯ:\n"
         f"· Длина КАЖДОГО ника: строго {length_rule} символов. Пересчитывай буквы перед выводом!\n"
         f"· Только строчные латинские буквы (a-z). Никаких цифр, подчёркиваний, дефисов и пробелов.\n"
-        f"· Равномерный разброс по алфавиту: две одинаковые начальные буквы подряд запрещены.\n"
+        f"· РАВНОМЕРНЫЙ РАЗБРОС: Начальные буквы ников должны быть максимально разными. ЗАПРЕЩЕНО генерировать больше 2 ников на одну и ту же начальную букву!\n"
         f"· Никаких повторов внутри ответа. Исключи уже выданные ники: [нет].\n\n"
         f"ФОРМАТ ОТВЕТА:\n"
         f"Выведи ТОЛЬКО список ников через запятую и пробел. Без пояснений, нумерации и лишнего текста."
     )
 
-# --- Основная логика генерации ---
 async def process_generation(message: types.Message):
     user_id = message.from_user.id
     client_name = user_selected_app.get(user_id, "main")
     length_mode = user_length_mode.get(user_id, "len_5")
-    count_to_request = user_counts.get(user_id, 10) # по умолчанию 10
+    count_to_request = user_counts.get(user_id, 10)
     
     if account_checks.get(client_name, 0) >= MAX_CHECKS_PER_ACC:
         display_name = all_accounts_data.get(client_name, {}).get("NAME", client_name)
@@ -210,25 +200,52 @@ async def process_generation(message: types.Message):
         
     await message.answer(f"🧠 Генерирую {count_to_request} ников через ИИ (~5-10 сек)...")
     
-    start_letter = random.choice('abcdefghijklmnopqrstuvwxyz')
+    # ИЗМЕНЕНИЕ: Генерируем в цикле, пока не наберем нужное количество
+    names_to_check = []
+    attempts = 0
+    max_attempts = 5 # Максимум 5 попыток догенерации
     
-    prompt = build_prompt(user_id, count_to_request, length_mode, start_letter)
-    raw_reply = await generate_nicks(prompt)
-    
-    if not raw_reply:
-        await message.answer(f"❌ Нейросеть не ответила.")
-        return
+    while len(names_to_check) < count_to_request and attempts < max_attempts:
+        attempts += 1
+        # Берем случайную букву для каждого запроса
+        start_letter = random.choice('abcdefghijklmnopqrstuvwxyz')
+        
+        # Просим ИИ чуть больше, чем нужно, чтобы был запас
+        request_count = count_to_request - len(names_to_check) + 5
+        
+        prompt = build_prompt(user_id, request_count, length_mode, start_letter)
+        raw_reply = await generate_nicks(prompt)
+        
+        if not raw_reply:
+            continue
 
-    names = re.findall(r'[a-z]{5,12}', raw_reply.lower())
-    if length_mode == "len_5": names = [n for n in names if len(n) == 5]
-    elif length_mode == "len_6_7": names = [n for n in names if len(n) in (6, 7)]
-    elif length_mode == "len_9_12": names = [n for n in names if 9 <= len(n) <= 12]
-    
-    names_to_check = list(dict.fromkeys(names))[:count_to_request]
+        names = re.findall(r'[a-z]{5,12}', raw_reply.lower())
+        
+        if length_mode == "len_5": 
+            names = [n for n in names if len(n) == 5]
+        elif length_mode == "len_6_7": 
+            names = [n for n in names if len(n) in (6, 7)]
+        elif length_mode == "len_9_12": 
+            names = [n for n in names if 9 <= len(n) <= 12]
+            
+        # Добавляем только новые ники, исключая дубликаты
+        for n in names:
+            if n not in names_to_check:
+                names_to_check.append(n)
+        
+        # Если ИИ выдал мало, ждем немного перед следующим запросом
+        if len(names_to_check) < count_to_request:
+            await asyncio.sleep(1)
+
+    # Обрезаем до ровно нужного количества
+    names_to_check = names_to_check[:count_to_request]
 
     if not names_to_check:
-        await message.answer(f"🤷 В ответе не найдено ников нужной длины.")
+        await message.answer(f"🤷 Не удалось сгенерировать ники. Попробуй еще раз.")
         return
+        
+    if len(names_to_check) < count_to_request:
+        await message.answer(f"⚠️ ИИ смог выдать только {len(names_to_check)} ников из {count_to_request} за {attempts} попыток.")
 
     if user_settings.get(user_id, {}).get("show_before_check", True):
         preview = ", ".join(names_to_check[:20]) + ("..." if len(names_to_check) > 20 else "")
@@ -264,7 +281,6 @@ async def process_generation(message: types.Message):
     for j in range(0, len(final_message), 4000):
         await message.answer(final_message[j:j+4000], parse_mode=ParseMode.HTML)
 
-# --- Команда /q ---
 async def process_manual_check(message: types.Message):
     user_id = message.from_user.id
     client_name = user_selected_app.get(user_id, "main")
@@ -320,7 +336,6 @@ async def process_manual_check(message: types.Message):
     for j in range(0, len(final_message), 4000):
         await message.answer(final_message[j:j+4000], parse_mode=ParseMode.HTML)
 
-# --- Меню выбора аккаунта ---
 async def show_app_selection(message: types.Message):
     builder = InlineKeyboardBuilder()
     for name, data in all_accounts_data.items():
@@ -340,7 +355,6 @@ async def set_app_callback(callback: types.CallbackQuery):
     await callback.message.edit_text(f"✅ Выбран аккаунт: <b>{display_name}</b>\n📉 Осталось проверок: {checks_left}/200", parse_mode=ParseMode.HTML)
     await callback.answer()
 
-# --- Настройки ---
 async def show_settings(m: types.Message):
     builder = InlineKeyboardBuilder()
     show_before = user_settings.get(m.from_user.id, {}).get("show_before_check", True)
@@ -375,7 +389,6 @@ async def set_ai(callback: types.CallbackQuery):
     await callback.message.answer("ℹ️ Смена ИИ в разработке. Пока используется llmf.")
     await callback.answer()
 
-# --- ДОБАВЛЕНИЕ УСТРОЙСТВА (НОВЫЙ АККАУНТ) ---
 @dp.callback_query(F.data == "add_device")
 async def add_device_start(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer(
@@ -468,7 +481,6 @@ async def add_acc_code(m: types.Message, state: FSMContext):
         await m.answer(f"❌ Ошибка авторизации: {e}")
     await state.clear()
 
-# --- Команда /start ---
 async def start(m: types.Message, state: FSMContext):
     await state.clear()
     await m.answer(
@@ -480,7 +492,6 @@ async def start(m: types.Message, state: FSMContext):
         parse_mode=ParseMode.HTML
     )
 
-# --- Обработка кнопки "Мой промт" ---
 @dp.message(F.text == "✍️ Мой промт")
 async def prompt_menu(m: types.Message, state: FSMContext):
     current_prompt = user_prompts.get(m.from_user.id, "").strip()
@@ -496,7 +507,7 @@ async def prompt_menu(m: types.Message, state: FSMContext):
             f"ЖЁСТКИЕ ОГРАНИЧЕНИЯ:\n"
             f"· Длина КАЖДОГО ника: строго {{length_rule}} символов. Пересчитывай буквы перед выводом!\n"
             f"· Только строчные латинские буквы (a-z). Никаких цифр, подчёркиваний, дефисов и пробелов.\n"
-            f"· Равномерный разброс по алфавиту: две одинаковые начальные буквы подряд запрещены.\n"
+            f"· РАВНОМЕРНЫЙ РАЗБРОС: Начальные буквы ников должны быть максимально разными. ЗАПРЕЩЕНО генерировать больше 2 ников на одну и ту же начальную букву!\n"
             f"· Никаких повторов внутри ответа. Исключи уже выданные ники: [{{avoid_str}}].\n\n"
             f"ФОРМАТ ОТВЕТА:\n"
             f"Выведи ТОЛЬКО список ников через запятую и пробел. Без пояснений, нумерации и лишнего текста."
@@ -546,11 +557,9 @@ async def confirm_prompt(callback: types.CallbackQuery):
 async def settings_menu(m: types.Message):
     await show_settings(m)
 
-# --- 2 ЭТАП: Выбор количества ---
 async def handle_text(m: types.Message):
     text = m.text
     
-    # 1 этап - выбор длины
     if text in ["5 букв", "6-7 букв", "9-12 букв"]:
         length_map = {"5 букв": "len_5", "6-7 букв": "len_6_7", "9-12 букв": "len_9_12"}
         user_length_mode[m.from_user.id] = length_map[text]
@@ -558,7 +567,6 @@ async def handle_text(m: types.Message):
                        reply_markup=get_count_keyboard(), parse_mode=ParseMode.HTML)
         return
 
-    # 2 этап - выбор количества и старт
     if text in ["10", "30", "50", "100", "200"]:
         if m.from_user.id not in user_length_mode:
             await m.answer("⚠️ Сначала выбери длину ников (5, 6-7 или 9-12 букв).", reply_markup=get_reply_keyboard())
