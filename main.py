@@ -52,9 +52,41 @@ TEST_PREMIUM_PRICE_STARS = 1  # Тестовый премиум
 BASE_STARS_PER_REQUEST = 1.0
 MIN_STARS_PER_REQUEST = 0.85
 
-# --- Файл данных ---
+# --- Данные аккаунтов ---
+account_checks = {name: 0 for name in ["main", "acc_1", "acc_2", "acc_3", "acc_4", "acc_5"]}
+MAX_CHECKS_PER_ACC = 200
+
+all_accounts_data = {
+    "main": {"API_ID": API_ID, "API_HASH": API_HASH, "PHONE": PHONE, "NAME": "Scrtyb"},
+    "acc_1": {"API_ID": ACCOUNTS["acc_1"]["API_ID"], "API_HASH": ACCOUNTS["acc_1"]["API_HASH"], "PHONE": ACCOUNTS["acc_1"]["PHONE"], "NAME": "Acc_1"},
+    "acc_2": {"API_ID": ACCOUNTS["acc_2"]["API_ID"], "API_HASH": ACCOUNTS["acc_2"]["API_HASH"], "PHONE": ACCOUNTS["acc_2"]["PHONE"], "NAME": "Acc_2"},
+    "acc_3": {"API_ID": ACCOUNTS["acc_3"]["API_ID"], "API_HASH": ACCOUNTS["acc_3"]["API_HASH"], "PHONE": ACCOUNTS["acc_3"]["PHONE"], "NAME": "Rluon"},
+    "acc_4": {"API_ID": ACCOUNTS["acc_4"]["API_ID"], "API_HASH": ACCOUNTS["acc_4"]["API_HASH"], "PHONE": ACCOUNTS["acc_4"]["PHONE"], "NAME": "Ванек"},
+}
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = "limits.json"
 
+# ==========================================
+# КЛАССЫ СОСТОЯНИЙ (СТРОГО ДО ДЕКОРАТОРОВ!)
+# ==========================================
+class PromptState(StatesGroup):
+    waiting_for_prompt = State()
+
+class AddAccState(StatesGroup):
+    waiting_for_api_id = State()
+    waiting_for_api_hash = State()
+    waiting_for_phone = State()
+    waiting_for_code = State()
+
+class CountState(StatesGroup):
+    waiting_for_count = State()
+
+class TopupState(StatesGroup):
+    waiting_for_custom_amount = State()
+# ==========================================
+
+# ---------- Утилиты (JSON) ----------
 def load_state():
     global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings
     if not os.path.exists(DATA_FILE):
@@ -743,10 +775,8 @@ async def handle_text(m: types.Message, state: FSMContext):
         if not is_premium(user_id):
             builder = InlineKeyboardBuilder()
             builder.button(text=f"💎 Купить Premium — {PREMIUM_PRICE_STARS} ⭐", callback_data="buy_premium")
-            # Добавляем тестовую кнопку только для админов (и только если они не в режиме юзера)
             if is_admin_mode(user_id):
                 builder.button(text=f"🧪 Тест Premium — {TEST_PREMIUM_PRICE_STARS} ⭐", callback_data="buy_test_premium")
-            
             builder.adjust(1)
             await m.answer(
                 "🔒 <b>Длина 5 букв доступна только с Premium.</b>\n\n"
@@ -1054,7 +1084,6 @@ async def show_admin_panel(m: types.Message):
     builder.button(text="📊 Статистика лимитов", callback_data="adm_stats")
     builder.button(text="👤 Режим пользователя", callback_data="adm_user_mode")
     
-    # Кнопка фейк-режима
     test_status = "Вкл 🧪" if m.from_user.id in admin_test_mode else "Выкл ❌"
     builder.button(text=f"🔮 Фейк-звёзды: {test_status}", callback_data="adm_toggle_fake")
     
@@ -1138,7 +1167,6 @@ async def adm_user_mode(callback: types.CallbackQuery):
 @dp.message(Command("offadv"))
 async def offadv_command(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
-    # Проверяем, что это админ (в базе), иначе игнорируем
     if not is_admin(user_id):
         await message.answer("У тебя нет доступа к этой команде.")
         return
@@ -1169,7 +1197,7 @@ async def main():
 
     dp.message.register(start, Command("start"))
     dp.message.register(process_manual_check, Command("q"))
-    dp.message.register(offadv_command, Command("offadv"))  # Регистрируем команду /offadv
+    dp.message.register(offadv_command, Command("offadv"))
     dp.message.register(handle_text)
 
     print("Бот запущен!")
