@@ -31,15 +31,16 @@ user_selected_app = {}
 user_prompts = {}
 user_counts = {}
 user_settings = {}
+user_length_mode = {} # Запоминаем длину, выбранную на 1 этапе
 
 # Учет проверок по аккаунтам
 account_checks = {name: 0 for name in ["main", "acc_1", "acc_2", "acc_3", "acc_4", "acc_5"]}
 MAX_CHECKS_PER_ACC = 200
 
-# Имена для кнопок. Если имени нет - будет использоваться технический ключ (acc_2)
+# Имена для кнопок. Main теперь Scrtyb.
 all_accounts_data = {
-    "main": {"API_ID": API_ID, "API_HASH": API_HASH, "PHONE": PHONE, "NAME": "Main"},
-    "acc_1": {"API_ID": ACCOUNTS["acc_1"]["API_ID"], "API_HASH": ACCOUNTS["acc_1"]["API_HASH"], "PHONE": ACCOUNTS["acc_1"]["PHONE"], "NAME": "Scrtyb"},
+    "main": {"API_ID": API_ID, "API_HASH": API_HASH, "PHONE": PHONE, "NAME": "Scrtyb"},
+    "acc_1": {"API_ID": ACCOUNTS["acc_1"]["API_ID"], "API_HASH": ACCOUNTS["acc_1"]["API_HASH"], "PHONE": ACCOUNTS["acc_1"]["PHONE"], "NAME": "Acc_1"},
     "acc_2": {"API_ID": ACCOUNTS["acc_2"]["API_ID"], "API_HASH": ACCOUNTS["acc_2"]["API_HASH"], "PHONE": ACCOUNTS["acc_2"]["PHONE"]},
     "acc_3": {"API_ID": ACCOUNTS["acc_3"]["API_ID"], "API_HASH": ACCOUNTS["acc_3"]["API_HASH"], "PHONE": ACCOUNTS["acc_3"]["PHONE"], "NAME": "Rluon"},
     "acc_4": {"API_ID": ACCOUNTS["acc_4"]["API_ID"], "API_HASH": ACCOUNTS["acc_4"]["API_HASH"], "PHONE": ACCOUNTS["acc_4"]["PHONE"], "NAME": "Ванек"},
@@ -56,6 +57,22 @@ class AddAccState(StatesGroup):
     waiting_for_api_hash = State()
     waiting_for_phone = State()
     waiting_for_code = State()
+
+# --- Клавиатуры ---
+def get_reply_keyboard():
+    builder = ReplyKeyboardBuilder()
+    builder.row(KeyboardButton(text="5 букв"), KeyboardButton(text="6-7 букв"))
+    builder.row(KeyboardButton(text="9-12 букв"), KeyboardButton(text="⚙️ Приложение"))
+    builder.row(KeyboardButton(text="✍️ Мой промт"), KeyboardButton(text="⚙️ Настройки"))
+    return builder.as_markup(resize_keyboard=True)
+
+def get_count_keyboard():
+    """Клавиатура для 2-го этапа: выбор количества"""
+    builder = ReplyKeyboardBuilder()
+    builder.row(KeyboardButton(text="10"), KeyboardButton(text="30"), KeyboardButton(text="50"))
+    builder.row(KeyboardButton(text="100"), KeyboardButton(text="200"))
+    builder.row(KeyboardButton(text="🔙 Назад"))
+    return builder.as_markup(resize_keyboard=True)
 
 # --- Ленивое подключение аккаунта ---
 async def get_client(client_name: str, message: types.Message = None) -> TelegramClient:
@@ -77,7 +94,8 @@ async def get_client(client_name: str, message: types.Message = None) -> Telegra
         return client
 
     if message:
-        await message.answer(f"🔐 Нет сессии для <b>{client_name}</b>. Генерирую QR...", parse_mode=ParseMode.HTML)
+        display_name = data.get("NAME", client_name)
+        await message.answer(f"🔐 Нет сессии для <b>{display_name}</b>. Генерирую QR...", parse_mode=ParseMode.HTML)
         try:
             qr_login = await client.qr_login()
             url = qr_login.url
@@ -85,11 +103,11 @@ async def get_client(client_name: str, message: types.Message = None) -> Telegra
                 async with session.get(f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data={url}") as resp:
                     if resp.status == 200:
                         photo = types.BufferedInputFile(await resp.read(), filename="qr.png")
-                        await message.answer_photo(photo, caption=f"📱 Вход в {client_name}.\nНастройки → Устройства → Подключить устройство.")
+                        await message.answer_photo(photo, caption=f"📱 Вход в {display_name}.\nНастройки → Устройства → Подключить устройство.")
             try:
                 await asyncio.wait_for(qr_login.wait(), timeout=60)
                 clients[client_name] = client
-                await message.answer(f"✅ Аккаунт <b>{client_name}</b> авторизован!", parse_mode=ParseMode.HTML)
+                await message.answer(f"✅ Аккаунт <b>{display_name}</b> авторизован!", parse_mode=ParseMode.HTML)
                 return client
             except asyncio.TimeoutError:
                 await message.answer("⏰ Время вышло.")
@@ -173,21 +191,25 @@ def build_prompt(user_id: int, count: int, length_mode: str, start_letter: str =
     )
 
 # --- Основная логика генерации ---
-async def process_generation(message: types.Message, length_mode: str):
+async def process_generation(message: types.Message):
     user_id = message.from_user.id
     client_name = user_selected_app.get(user_id, "main")
+    length_mode = user_length_mode.get(user_id, "len_5")
+    count_to_request = user_counts.get(user_id, 10) # по умолчанию 10
     
     if account_checks.get(client_name, 0) >= MAX_CHECKS_PER_ACC:
-        await message.answer(f"⛔️ Лимит проверок для аккаунта <b>{client_name}</b> исчерпан (200/200). Выбери другой аккаунт.", parse_mode=ParseMode.HTML)
+        display_name = all_accounts_data.get(client_name, {}).get("NAME", client_name)
+        await message.answer(f"⛔️ Лимит проверок для аккаунта <b>{display_name}</b> исчерпан (200/200). Выбери другой аккаунт.", parse_mode=ParseMode.HTML)
         return
 
-    await message.answer(f"🔄 Подключаю аккаунт [{client_name}] (осталось проверок: {MAX_CHECKS_PER_ACC - account_checks.get(client_name, 0)})...")
+    display_name = all_accounts_data.get(client_name, {}).get("NAME", client_name)
+    await message.answer(f"🔄 Подключаю аккаунт [{display_name}] (осталось проверок: {MAX_CHECKS_PER_ACC - account_checks.get(client_name, 0)})...", reply_markup=get_reply_keyboard())
+    
     if not await get_client(client_name, message):
         return
         
-    await message.answer(f"🧠 Генерирую ники через ИИ (~5-10 сек)...")
+    await message.answer(f"🧠 Генерирую {count_to_request} ников через ИИ (~5-10 сек)...")
     
-    count_to_request = user_counts.get(user_id, 100)
     start_letter = random.choice('abcdefghijklmnopqrstuvwxyz')
     
     prompt = build_prompt(user_id, count_to_request, length_mode, start_letter)
@@ -213,13 +235,13 @@ async def process_generation(message: types.Message, length_mode: str):
         await message.answer(f"👀 <b>Предпросмотр ({len(names_to_check)} ников):</b>\n<code>{preview}</code>\n\nНачинаю проверку...", parse_mode=ParseMode.HTML)
         await asyncio.sleep(2)
 
-    status_msg = await message.answer(f"🔍 Проверяю ники через [{client_name}]...")
+    status_msg = await message.answer(f"🔍 Проверяю ники через [{display_name}]...")
     free_results = []
     all_results = []
     
     for i, name in enumerate(names_to_check):
         if account_checks.get(client_name, 0) >= MAX_CHECKS_PER_ACC:
-            await message.answer(f"⛔️ Достигнут лимит проверок для аккаунта {client_name}. Проверка остановлена.")
+            await message.answer(f"⛔️ Достигнут лимит проверок для аккаунта {display_name}. Проверка остановлена.")
             break
 
         await status_msg.edit_text(f"🔍 Проверяю {i+1}/{len(names_to_check)}: @{name}\n✅ Свободных: {len(free_results)}\n📉 Осталось проверок: {MAX_CHECKS_PER_ACC - account_checks.get(client_name, 0)}")
@@ -246,12 +268,13 @@ async def process_generation(message: types.Message, length_mode: str):
 async def process_manual_check(message: types.Message):
     user_id = message.from_user.id
     client_name = user_selected_app.get(user_id, "main")
+    display_name = all_accounts_data.get(client_name, {}).get("NAME", client_name)
     
     if account_checks.get(client_name, 0) >= MAX_CHECKS_PER_ACC:
-        await message.answer(f"⛔️ Лимит проверок для аккаунта <b>{client_name}</b> исчерпан (200/200).", parse_mode=ParseMode.HTML)
+        await message.answer(f"⛔️ Лимит проверок для аккаунта <b>{display_name}</b> исчерпан (200/200).", parse_mode=ParseMode.HTML)
         return
 
-    await message.answer(f"🔄 Подключаю аккаунт [{client_name}]...")
+    await message.answer(f"🔄 Подключаю аккаунт [{display_name}]...")
     if not await get_client(client_name, message): return
     
     text = message.text.removeprefix("/q").strip()
@@ -274,7 +297,7 @@ async def process_manual_check(message: types.Message):
     
     for i, name in enumerate(names_to_check):
         if account_checks.get(client_name, 0) >= MAX_CHECKS_PER_ACC:
-            await message.answer(f"⛔️ Достигнут лимит проверок для {client_name}. Остановлено.")
+            await message.answer(f"⛔️ Достигнут лимит проверок для {display_name}. Остановлено.")
             break
 
         await status_msg.edit_text(f"🔍 {i+1}/{len(names_to_check)}: @{name}\n✅ Свободных: {len(free_results)}\n📉 Осталось: {MAX_CHECKS_PER_ACC - account_checks.get(client_name, 0)}")
@@ -301,9 +324,7 @@ async def process_manual_check(message: types.Message):
 async def show_app_selection(message: types.Message):
     builder = InlineKeyboardBuilder()
     for name, data in all_accounts_data.items():
-        # Берем имя из "NAME". Если его нет - будет использовать техническое имя (acc_2)
         display_name = data.get("NAME", name)
-        
         current_mark = "✅ " if name == user_selected_app.get(message.from_user.id, "main") else ""
         checks_left = MAX_CHECKS_PER_ACC - account_checks.get(name, 0)
         builder.button(text=f"{current_mark}{display_name} ({checks_left}/200)", callback_data=f"set_app_{name}")
@@ -314,11 +335,8 @@ async def show_app_selection(message: types.Message):
 async def set_app_callback(callback: types.CallbackQuery):
     app_name = callback.data.replace("set_app_", "")
     user_selected_app[callback.from_user.id] = app_name
-    
-    # Показываем красивое имя в сообщении
     display_name = all_accounts_data.get(app_name, {}).get("NAME", app_name)
     checks_left = MAX_CHECKS_PER_ACC - account_checks.get(app_name, 0)
-    
     await callback.message.edit_text(f"✅ Выбран аккаунт: <b>{display_name}</b>\n📉 Осталось проверок: {checks_left}/200", parse_mode=ParseMode.HTML)
     await callback.answer()
 
@@ -450,14 +468,6 @@ async def add_acc_code(m: types.Message, state: FSMContext):
         await m.answer(f"❌ Ошибка авторизации: {e}")
     await state.clear()
 
-# --- Клавиатура ---
-def get_reply_keyboard():
-    builder = ReplyKeyboardBuilder()
-    builder.row(KeyboardButton(text="5 букв"), KeyboardButton(text="6-7 букв"))
-    builder.row(KeyboardButton(text="9-12 букв"), KeyboardButton(text="⚙️ Приложение"))
-    builder.row(KeyboardButton(text="✍️ Мой промт"), KeyboardButton(text="⚙️ Настройки"))
-    return builder.as_markup(resize_keyboard=True)
-
 # --- Команда /start ---
 async def start(m: types.Message, state: FSMContext):
     await state.clear()
@@ -536,14 +546,38 @@ async def confirm_prompt(callback: types.CallbackQuery):
 async def settings_menu(m: types.Message):
     await show_settings(m)
 
+# --- 2 ЭТАП: Выбор количества ---
 async def handle_text(m: types.Message):
     text = m.text
-    if text == "5 букв": await process_generation(m, "len_5")
-    elif text == "6-7 букв": await process_generation(m, "len_6_7")
-    elif text == "9-12 букв": await process_generation(m, "len_9_12")
-    elif text == "⚙️ Приложение": await show_app_selection(m)
-    else:
-        await m.answer("Используй кнопки внизу или команду /q для проверки своих ников.")
+    
+    # 1 этап - выбор длины
+    if text in ["5 букв", "6-7 букв", "9-12 букв"]:
+        length_map = {"5 букв": "len_5", "6-7 букв": "len_6_7", "9-12 букв": "len_9_12"}
+        user_length_mode[m.from_user.id] = length_map[text]
+        await m.answer(f"📏 Выбрана длина: <b>{text}</b>\n\nТеперь выбери <b>количество</b> для генерации:", 
+                       reply_markup=get_count_keyboard(), parse_mode=ParseMode.HTML)
+        return
+
+    # 2 этап - выбор количества и старт
+    if text in ["10", "30", "50", "100", "200"]:
+        if m.from_user.id not in user_length_mode:
+            await m.answer("⚠️ Сначала выбери длину ников (5, 6-7 или 9-12 букв).", reply_markup=get_reply_keyboard())
+            return
+        
+        user_counts[m.from_user.id] = int(text)
+        await m.answer(f"✅ Настройки: {user_length_mode[m.from_user.id]} | {text} ников. Запускаю...", reply_markup=get_reply_keyboard())
+        await process_generation(m)
+        return
+
+    if text == "🔙 Назад":
+        await m.answer("Возврат в главное меню.", reply_markup=get_reply_keyboard())
+        return
+
+    if text == "⚙️ Приложение":
+        await show_app_selection(m)
+        return
+
+    await m.answer("Используй кнопки внизу или команду /q для проверки своих ников.", reply_markup=get_reply_keyboard())
 
 async def main():
     print("Запуск бота...")
