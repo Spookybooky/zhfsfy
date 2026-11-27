@@ -216,9 +216,9 @@ async def check_subscriptions(user_id: int) -> bool:
 
 def get_sub_keyboard():
     builder = InlineKeyboardBuilder()
-    builder.button(text="📢 Spooky Elite News", url="https://t.me/spookyelitenews")
-    builder.button(text="📢 Spooky Mod Perexod", url="https://t.me/spookymodperexod")
-    builder.button(text="📢 Spooky Scripts", url="https://t.me/spookyscripts")
+    builder.button(text="📢 Спонсор 1", url="https://t.me/spookyelitenews")
+    builder.button(text="📢 Спонсор 2", url="https://t.me/+GMHDq5Fij2M5MmFh")
+    builder.button(text="📢 Спонсор 3", url="https://t.me/spookyscripts")
     builder.button(text="✅ Проверить подписку", callback_data="check_sub")
     builder.adjust(1)
     return builder.as_markup()
