@@ -35,13 +35,13 @@ user_prompts = {}
 user_counts = {}
 user_settings = {}
 user_length_mode = {}
-user_with_digits = {} # Использовать ли цифры (0-o, 1-i)
+user_with_digits = {} 
+admin_reply_state = {} # Для анонимных ответов: {admin_id: user_id}
 
 # --- Админы и их режимы ---
 ADMIN_IDS = {6621617827, 8634623610, 7326365411}
 admin_test_mode = set()
 admin_user_mode = set()
-SCREENSHOT_RECEIVER_ID = 6621617827
 
 # --- Каналы и Логи ---
 LOG_CHANNEL_ID = -1005650521549
@@ -95,6 +95,8 @@ class ScreenshotState(StatesGroup):
     waiting_for_screenshot = State()
 class EvalState(StatesGroup):
     waiting_for_username = State()
+class ReplyUserState(StatesGroup):
+    waiting_for_reply_text = State()
 # ==========================================
 
 # ---------- Утилиты (JSON) ----------
@@ -188,7 +190,8 @@ def get_sub_keyboard():
 def get_main_keyboard(user_id: int):
     builder = ReplyKeyboardBuilder()
     builder.row(KeyboardButton(text="🚀 Сгенерировать"), KeyboardButton(text="⚖️ Оценка"))
-    builder.row(KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Бонусы"))
+    builder.row(KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Рефералы"))
+    builder.row(KeyboardButton(text="📸 TikTok Задания"))
     if is_admin_mode(user_id):
         builder.row(KeyboardButton(text="🛠 Админ-панель"))
     elif is_premium(user_id):
@@ -206,24 +209,28 @@ def get_generate_keyboard():
     builder.adjust(1)
     return builder.as_markup()
 
-# ---------- Генерация "плохих" ников (для экономии запросов) ----------
+def get_topup_keyboard():
+    builder = InlineKeyboardBuilder()
+    for req in (10, 20, 50):
+        stars = calc_stars_for_requests(req)
+        builder.button(text=f"{req} запросов — {stars} ⭐", callback_data=f"topup_buy_{req}")
+    builder.button(text="✏️ Своё количество", callback_data="topup_custom")
+    builder.adjust(1)
+    return builder.as_markup()
+
+# ---------- Генерация ----------
 def generate_bad_username(target_length: int, with_digits: bool = False) -> str:
-    """Генерирует ник, который с большой вероятностью будет свободен (плохое звучание, мало гласных)."""
     vowels = "aeiouy"
     consonants = "bcdfghjklmnpqrstvwxz"
     chars = vowels + consonants
     if with_digits: chars += "0123456789"
     
     for _ in range(100):
-        # Пытаемся сделать так, чтобы было мало гласных (1 или 2)
         name = "".join(random.choices(chars, k=target_length))
         if not name[0].isalpha(): continue
-        
         v_count = sum(1 for c in name if c in vowels)
-        if v_count > 2: continue # Слишком читаемое
-        
-        if re.search(r'[bcdfghjklmnpqrstvwxz]{5,}', name): continue # Слишком много согласных подряд
-        
+        if v_count > 2: continue
+        if re.search(r'[bcdfghjklmnpqrstvwxz]{5,}', name): continue
         return name
     return "".join(random.choices(chars, k=target_length))
 
@@ -236,9 +243,7 @@ def generate_nick_batch(count: int, length_mode: str, with_digits: bool) -> list
     while len(result) < count and attempts < count * 50:
         attempts += 1
         L = random.choice(lengths)
-        # Для юзеров генерим "плохие" ники, для админов - красивые (старая логика)
-        if True: # Мы юзаем новую функцию для всех
-            nick = generate_bad_username(L, with_digits)
+        nick = generate_bad_username(L, with_digits)
         if nick not in seen:
             seen.add(nick)
             result.append(nick)
@@ -246,7 +251,6 @@ def generate_nick_batch(count: int, length_mode: str, with_digits: bool) -> list
 
 # ---------- Оценка (Scoring) ----------
 async def evaluate_username(username: str) -> tuple[int, str]:
-    """Оценивает ник от 0 до 10."""
     username = username.lower().replace("@", "")
     length = len(username)
     vowels = sum(1 for c in username if c in "aeiouy")
@@ -254,7 +258,6 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     score = 10
     reasons = []
 
-    # Штрафы
     if length == 5: score += 2
     elif length in (6, 7): score += 1
     elif length > 10: score -= 2
@@ -279,7 +282,6 @@ async def evaluate_username(username: str) -> tuple[int, str]:
         score -= 2
         reasons.append("⚠️ Сложночитаемые скопления согласных")
     
-    # Бонусы
     if username.isalpha():
         score += 1
         reasons.append("✅ Только буквы")
@@ -288,14 +290,12 @@ async def evaluate_username(username: str) -> tuple[int, str]:
         reasons.append("✅ Похоже на бренд")
     
     score = max(0, min(10, score))
-    
-    # Ссылка на фрагмент для визуальной проверки
     fragment_link = f"https://fragment.com/username/{username}"
     reasons.append(f"\n🔗 [Проверить на Fragment]({fragment_link})")
     
     return score, "\n".join(reasons)
 
-# ---------- Остальные функции (Telethon, оплата и тд) ----------
+# ---------- Telethon ----------
 async def get_client(client_name: str, message: types.Message = None) -> TelegramClient:
     global clients
     if client_name in clients: return clients[client_name]
@@ -337,7 +337,8 @@ async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, 
     global account_checks
     if account_checks.get(client_name, 0) >= MAX_CHECKS_PER_ACC: return False, f"🚨 Лимит проверок исчерпан."
     tg_client = clients.get(client_name)
-    if not tg_client: return False, f"🚨 Клиент не подключен."
+    if not tg_client: 
+        return False, f"🚨 Ошибка: аккаунт '{client_name}' не подключен! Сначала сгенерируйте ники, чтобы бот авторизовался."
     if username.endswith('_bot'): return False, f"❌ @{username} — занят (бот)"
     try:
         await tg_client(functions.contacts.ResolveUsernameRequest(username=username))
@@ -377,7 +378,6 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
         await status_msg.edit_text(f"🔍 Проверяю {i+1}/{len(names)}: @{name}\n✅ Свободных: {len(free_results)}")
         await asyncio.sleep(1.2)
     
-    # Вывод с оценкой
     final_msg = f"📊 <b>Найдено {len(free_results)} свободных:</b>\n\n"
     for res in free_results:
         nick = res.split("@")[1].split(" ")[0]
@@ -497,7 +497,6 @@ async def eval_input(m: types.Message, state: FSMContext):
     
     await state.clear()
     score, details = await evaluate_username(username)
-    # Проверяем занятость через ТГ
     is_free, status_text = await check_username_via_tg(username, user_selected_app.get(m.from_user.id, "main"))
     
     text = (
@@ -508,7 +507,7 @@ async def eval_input(m: types.Message, state: FSMContext):
     )
     await m.answer(text, parse_mode=ParseMode.Markdown, reply_markup=get_main_keyboard(m.from_user.id))
 
-# ---------- ПРОФИЛЬ, БОНУСЫ, ПОДДЕРЖКА (СТАРОЕ) ----------
+# ---------- ПРОФИЛЬ ----------
 @dp.message(F.text == "👤 Профиль")
 async def profile_menu(m: types.Message):
     left = get_requests_left(m.from_user.id)
@@ -516,31 +515,135 @@ async def profile_menu(m: types.Message):
     refs = user_referrals.get(m.from_user.id, 0)
     await m.answer(f"👤 <b>Твой профиль:</b>\n\n🆔 ID: <code>{m.from_user.id}</code>\n📊 Запросов: <b>{left}</b>\n💎 Premium: <b>{prem}</b>\n🎁 Друзей: <b>{refs}</b>", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
 
-@dp.message(F.text == "🎁 Бонусы")
-async def bonuses_menu(m: types.Message):
+# ---------- РЕФЕРАЛЫ (ОТДЕЛЬНО) ----------
+@dp.message(F.text == "🎁 Рефералы")
+async def referrals_menu(m: types.Message):
     user_id = m.from_user.id
     bot_info = await bot.get_me()
     ref_link = f"https://t.me/{bot_info.username}?start=ref_{user_id}"
-    text = f"🎁 <b>Бонусы</b>\n\n1️⃣ <b>Рефералы:</b> 1 друг = +2 запроса.\n<code>{ref_link}</code>\n\n2️⃣ <b>Задания (TikTok):</b> +5 запросов за скрин."
-    builder = InlineKeyboardBuilder()
-    builder.button(text="📸 Отправить скрин из TikTok", callback_data="send_task_screenshot")
-    builder.adjust(1)
-    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
+    text = f"🎁 <b>Рефералы</b>\n\n1 друг = +2 запроса.\n<code>{ref_link}</code>\n\n👥 Приглашено: {user_referrals.get(user_id, 0)} чел."
+    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(user_id))
 
-@dp.callback_query(F.data == "send_task_screenshot")
-async def ask_for_screenshot(callback: types.CallbackQuery, state: FSMContext):
-    await callback.message.answer("📸 Отправь скриншот твоего комментария в TikTok.", reply_markup=types.ReplyKeyboardRemove())
+# ---------- TIKTOK ЗАДАНИЯ ----------
+@dp.message(F.text == "📸 TikTok Задания")
+async def tiktok_menu(m: types.Message, state: FSMContext):
+    await m.answer(
+        "📸 <b>Задание: Реклама в TikTok</b>\n\n"
+        "Оставь комментарий под нашим видео, сделай скриншот и отправь его сюда.\n\n"
+        "💰 <b>Награда:</b> до 10 запросов (решает модератор)\n\n"
+        "Отправь скриншот (можно несколько):",
+        reply_markup=types.ReplyKeyboardRemove(),
+        parse_mode=ParseMode.HTML
+    )
     await state.set_state(ScreenshotState.waiting_for_screenshot)
-    await callback.answer()
 
 @dp.message(ScreenshotState.waiting_for_screenshot, F.photo | F.document)
 async def handle_screenshot(m: types.Message, state: FSMContext):
-    await m.copy_to(SCREENSHOT_RECEIVER_ID)
-    await bot.send_message(SCREENSHOT_RECEIVER_ID, f"📥 Скрин от @{m.from_user.username} (ID: <code>{m.from_user.id}</code>)\nЧтобы начислить: <code>/add_bonus {m.from_user.id} 5</code>", parse_mode=ParseMode.HTML)
-    await state.clear()
-    await m.answer("✅ Скриншот отправлен на проверку модератору!", reply_markup=get_main_keyboard(m.from_user.id))
+    user_id = m.from_user.id
+    user_link = f"@{m.from_user.username}" if m.from_user.username else f"<a href='tg://user?id={user_id}'>Пользователь</a>"
+    
+    # 1. Отправляем заявку (только текст) в канал
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ Разрешить", callback_data=f"approve_{user_id}")
+    builder.button(text="❌ Отклонить", callback_data=f"reject_{user_id}")
+    builder.adjust(2)
+    
+    try:
+        await bot.send_message(
+            LOG_CHANNEL_ID,
+            f"📥 <b>Новая заявка на запросы!</b>\n\n"
+            f"👤 От: {user_link} (ID: <code>{user_id}</code>)",
+            reply_markup=builder.as_markup(),
+            parse_mode=ParseMode.HTML
+        )
+    except Exception as e:
+        print(f"Ошибка отправки в канал: {e}")
 
-# ---------- ПРОЧИЕ ОБРАБОТЧИКИ (АДМИНКА, ОПЛАТА) ----------
+    # 2. Отправляем скриншоты админам в ЛС с кнопкой "Написать"
+    builder_ls = InlineKeyboardBuilder()
+    builder_ls.button(text="✉️ Написать юзеру", callback_data=f"reply_{user_id}")
+    
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                admin_id,
+                f"📥 <b>Заявка от</b> {user_link} (ID: <code>{user_id}</code>)\n"
+                f"Проверь скриншот ниже и нажми «Написать юзеру», если нужно связаться:",
+                reply_markup=builder_ls.as_markup(),
+                parse_mode=ParseMode.HTML
+            )
+            await m.copy_to(admin_id)
+        except Exception as e:
+            print(f"Ошибка отправки админу {admin_id}: {e}")
+
+    await state.clear()
+    await m.answer(
+        "✅ <b>Скриншот получен!</b>\n\n"
+        "Он отправлен на проверку модератору. Обычно это занимает от 1 до 24 часов.\n"
+        "Ожидай начисления запросов!",
+        reply_markup=get_main_keyboard(user_id)
+    )
+
+@dp.message(ScreenshotState.waiting_for_screenshot)
+async def handle_screenshot_wrong(m: types.Message):
+    await m.answer("⚠️ Пожалуйста, отправь именно фото (скриншот).")
+
+# ---------- ОБРАБОТКА ЗАЯВОК (ИНЛАЙН КНОПКИ В КАНАЛЕ) ----------
+@dp.callback_query(F.data.startswith("approve_"))
+async def approve_request(callback: types.CallbackQuery):
+    user_id = int(callback.data.split("_")[1])
+    user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + 5
+    save_state()
+    
+    await callback.message.edit_text(f"✅ <b>Заявка одобрена!</b>\nЮзеру <code>{user_id}</code> начислено +5 запросов.", parse_mode=ParseMode.HTML)
+    try:
+        await bot.send_message(user_id, "🎉 <b>Заявка одобрена!</b>\n\nТвой скриншот проверен, тебе начислено <b>+5 запросов</b>.", parse_mode=ParseMode.HTML)
+    except: pass
+    await callback.answer("Одобрено!")
+
+@dp.callback_query(F.data.startswith("reject_"))
+async def reject_request(callback: types.CallbackQuery):
+    user_id = int(callback.data.split("_")[1])
+    await callback.message.edit_text(f"❌ <b>Заявка отклонена.</b>\nПользователь <code>{user_id}</code> не получит запросы.", parse_mode=ParseMode.HTML)
+    try:
+        await bot.send_message(user_id, "❌ <b>Заявка отклонена.</b>\n\nВозможно, скриншот не соответствует условиям. Попробуй ещё раз!", parse_mode=ParseMode.HTML)
+    except: pass
+    await callback.answer("Отклонено!")
+
+# ---------- АНОНИМНЫЙ ОТВЕТ ИЗ ЛС ----------
+@dp.callback_query(F.data.startswith("reply_"))
+async def reply_to_user_start(callback: types.CallbackQuery, state: FSMContext):
+    user_id = int(callback.data.split("_")[1])
+    admin_reply_state[callback.from_user.id] = user_id
+    await callback.message.answer(f"✉️ Напиши текст для анонимного ответа юзеру <code>{user_id}</code>:", parse_mode=ParseMode.HTML)
+    await state.set_state(ReplyUserState.waiting_for_reply_text)
+    await callback.answer()
+
+@dp.message(ReplyUserState.waiting_for_reply_text)
+async def reply_to_user_send(m: types.Message, state: FSMContext):
+    admin_id = m.from_user.id
+    user_id = admin_reply_state.get(admin_id)
+    
+    if not user_id:
+        await m.answer("⚠️ Ошибка: не найден ID пользователя для ответа.")
+        await state.clear()
+        return
+        
+    if m.text == "/cancel":
+        await state.clear()
+        await m.answer("Отменено.", reply_markup=get_main_keyboard(admin_id))
+        return
+
+    try:
+        await bot.send_message(user_id, f"✉️ <b>Сообщение от модератора:</b>\n\n{m.text}", parse_mode=ParseMode.HTML)
+        await m.answer("✅ Сообщение успешно отправлено пользователю анонимно.", reply_markup=get_main_keyboard(admin_id))
+    except Exception as e:
+        await m.answer(f"❌ Не удалось отправить: {e}")
+        
+    await state.clear()
+    admin_reply_state.pop(admin_id, None)
+
+# ---------- ОСТАЛЬНЫЕ ОБРАБОТЧИКИ (АДМИНКА, ОПЛАТА) ----------
 @dp.message(F.text == "💎 Купить Premium")
 async def buy_premium_msg(m: types.Message):
     builder = InlineKeyboardBuilder()
@@ -583,7 +686,6 @@ async def process_successful_payment(message: types.Message):
         save_state()
         await message.answer("💎 <b>Premium активирован!</b>", reply_markup=get_main_keyboard(message.from_user.id), parse_mode=ParseMode.HTML)
 
-# ---------- АДМИН-ПАНЕЛЬ ----------
 @dp.message(F.text == "🛠 Админ-панель")
 async def show_admin_panel(m: types.Message):
     builder = InlineKeyboardBuilder()
