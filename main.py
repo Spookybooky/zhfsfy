@@ -1082,6 +1082,10 @@ async def show_admin_panel(m: types.Message):
     builder.button(text="✍️ Мой промт", callback_data="adm_prompt")
     builder.button(text="⚙️ Настройки", callback_data="adm_settings")
     builder.button(text="📊 Статистика лимитов", callback_data="adm_stats")
+    
+    # НОВАЯ КНОПКА ДЛЯ ТЕСТА ПРЕМИУМА
+    builder.button(text=f"🧪 Купить тестовый Premium ({TEST_PREMIUM_PRICE_STARS} ⭐)", callback_data="adm_buy_test_premium")
+    
     builder.button(text="👤 Режим пользователя", callback_data="adm_user_mode")
     
     test_status = "Вкл 🧪" if m.from_user.id in admin_test_mode else "Выкл ❌"
@@ -1089,6 +1093,16 @@ async def show_admin_panel(m: types.Message):
     
     builder.adjust(1)
     await m.answer("🛠 <b>Админ-панель</b>\n\nВыбери раздел:", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
+
+
+# --- НОВЫЙ ОБРАБОТЧИК ДЛЯ ТЕСТА ПРЕМИУМА ИЗ АДМИНКИ ---
+@dp.callback_query(F.data == "adm_buy_test_premium")
+async def adm_buy_test_premium(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await send_premium_invoice(callback.message.chat.id, callback.from_user.id, is_test=True)
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "adm_app")
