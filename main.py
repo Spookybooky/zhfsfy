@@ -776,10 +776,16 @@ async def set_app_callback(callback: types.CallbackQuery):
 async def main():
     print("Запуск Spookyelite...")
     load_state()
+    
+    # Регистрация всех команд и текстов
     dp.message.register(start, Command("start"))
     dp.message.register(offadv_command, Command("offadv"))
+    
+    # Вот та самая строка, которой не хватало!
+    dp.message.register(eval_input, EvalState.waiting_for_username)
+    
     print("Бот запущен!")
     await dp.start_polling(bot)
-
+    
 if __name__ == "__main__":
     asyncio.run(main())
