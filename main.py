@@ -11,11 +11,12 @@ import llmf
 from datetime import datetime, date
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
-from aiogram.enums import ParseMode
+from aiogram.enums import ParseMode, ChatMemberStatus
 from aiogram.types import KeyboardButton, LabeledPrice
 from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.exceptions import TelegramBadRequest
 
 # Подмена библиотеки шифрования для Telethon
 sys.modules['cryptg'] = cipheron
@@ -37,22 +38,31 @@ user_length_mode = {}
 
 # --- Админы и их режимы ---
 ADMIN_IDS = {6621617827, 8634623610, 7326365411}
-admin_test_mode = set()  # сюда добавляются ID админов, у которых вкл. фейк-звезды
-admin_user_mode = set()  # сюда добавляются ID админов, которые зашли в "режим пользователя"
+admin_test_mode = set()
+admin_user_mode = set()
 
-# --- Лимиты ---
+# --- Каналы и Логи ---
+LOG_CHANNEL_ID = -1005650521549  # Канал для логов
+REQUIRED_CHANNELS = [
+    -1003788328996,
+    -1003790642266,
+    -1006066788883
+]
+
+# --- Лимиты и Рефералы ---
 DAILY_LIMIT = 10
-user_daily_usage = {}      # user_id -> {"date": date, "used": int}
-user_extra_requests = {}   # user_id -> int (докупленные запросы)
-user_premium = set()       # user_id с Premium
+user_daily_usage = {}
+user_extra_requests = {}
+user_premium = set()
+user_referrals = {}        # user_id -> сколько рефералов привел
+referred_by = {}           # user_id -> кто пригласил
+all_users = set()          # Все, кто писал боту
 
-# --- Цены в Stars ---
+# --- Цены ---
 PREMIUM_PRICE_STARS = 30
-TEST_PREMIUM_PRICE_STARS = 1  # Тестовый премиум
-BASE_STARS_PER_REQUEST = 1.0
+TEST_PREMIUM_PRICE_STARS = 1
 MIN_STARS_PER_REQUEST = 0.85
 
-# --- Данные аккаунтов ---
 account_checks = {name: 0 for name in ["main", "acc_1", "acc_2", "acc_3", "acc_4", "acc_5"]}
 MAX_CHECKS_PER_ACC = 200
 
@@ -68,7 +78,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = "limits.json"
 
 # ==========================================
-# КЛАССЫ СОСТОЯНИЙ (СТРОГО ДО ДЕКОРАТОРОВ!)
+# КЛАССЫ СОСТОЯНИЙ
 # ==========================================
 class PromptState(StatesGroup):
     waiting_for_prompt = State()
@@ -84,11 +94,14 @@ class CountState(StatesGroup):
 
 class TopupState(StatesGroup):
     waiting_for_custom_amount = State()
+
+class BroadcastState(StatesGroup):
+    waiting_for_message = State()
 # ==========================================
 
 # ---------- Утилиты (JSON) ----------
 def load_state():
-    global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings
+    global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users
     if not os.path.exists(DATA_FILE):
         return
     try:
@@ -102,7 +115,9 @@ def load_state():
         }
         user_prompts = {int(k): v for k, v in data.get("prompts", {}).items()}
         user_settings = {int(k): v for k, v in data.get("settings", {}).items()}
-        print(f"[+] Загружено состояние: {len(user_premium)} премиумов, {len(user_extra_requests)} пополнений")
+        user_referrals = {int(k): v for k, v in data.get("referrals", {}).items()}
+        referred_by = {int(k): v for k, v in data.get("referred_by", {}).items()}
+        all_users = set(data.get("all_users", []))
     except Exception as e:
         print(f"[!] Ошибка загрузки состояния: {e}")
 
@@ -115,6 +130,9 @@ def save_state():
             "daily": {str(k): {"date": v["date"].isoformat(), "used": v["used"]} for k, v in user_daily_usage.items()},
             "prompts": {str(k): v for k, v in user_prompts.items()},
             "settings": {str(k): v for k, v in user_settings.items()},
+            "referrals": {str(k): v for k, v in user_referrals.items()},
+            "referred_by": {str(k): v for k, v in referred_by.items()},
+            "all_users": list(all_users),
         }
         with open(DATA_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
@@ -135,14 +153,11 @@ def calc_stars_for_requests(requests: int) -> int:
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
-
 def is_admin_mode(user_id: int) -> bool:
     return is_admin(user_id) and user_id not in admin_user_mode
 
-
 def is_premium(user_id: int) -> bool:
     return user_id in user_premium or is_admin_mode(user_id)
-
 
 def get_daily_usage(user_id: int) -> int:
     today = date.today()
@@ -151,7 +166,6 @@ def get_daily_usage(user_id: int) -> int:
         user_daily_usage[user_id] = {"date": today, "used": 0}
         return 0
     return data["used"]
-
 
 def add_daily_usage(user_id: int, amount: int):
     today = date.today()
@@ -162,14 +176,12 @@ def add_daily_usage(user_id: int, amount: int):
         data["used"] += amount
     save_state()
 
-
 def get_requests_left(user_id: int) -> int:
     if is_admin_mode(user_id):
         return 999999
     daily_left = max(0, DAILY_LIMIT - get_daily_usage(user_id))
     extra = user_extra_requests.get(user_id, 0)
     return daily_left + extra
-
 
 def consume_requests(user_id: int, amount: int):
     if is_admin_mode(user_id):
@@ -187,21 +199,46 @@ def consume_requests(user_id: int, amount: int):
         user_extra_requests[user_id] = max(0, user_extra_requests.get(user_id, 0) - remaining)
     save_state()
 
+# --- Проверка подписки на каналы ---
+async def check_subscriptions(user_id: int) -> bool:
+    if is_admin(user_id):
+        return True
+    
+    for channel_id in REQUIRED_CHANNELS:
+        try:
+            member = await bot.get_chat_member(chat_id=channel_id, user_id=user_id)
+            if member.status in [ChatMemberStatus.LEFT, ChatMemberStatus.KICKED]:
+                return False
+        except TelegramBadRequest:
+            print(f"[!] Ошибка проверки канала {channel_id}. Бот точно админ там?")
+            return False
+    return True
+
+def get_sub_keyboard():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="📢 Spooky Elite News", url="https://t.me/spookyelitenews")
+    builder.button(text="📢 Spooky Mod Perexod", url="https://t.me/spookymodperexod")
+    builder.button(text="📢 Spooky Scripts", url="https://t.me/spookyscripts")
+    builder.button(text="✅ Проверить подписку", callback_data="check_sub")
+    builder.adjust(1)
+    return builder.as_markup()
 
 def get_reply_keyboard(user_id: int):
     builder = ReplyKeyboardBuilder()
     if is_admin_mode(user_id):
         builder.row(KeyboardButton(text="5 букв"), KeyboardButton(text="6-7 букв"))
         builder.row(KeyboardButton(text="9-12 букв"), KeyboardButton(text="🛠 Админ-панель"))
+        builder.row(KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Рефералы"))
         builder.row(KeyboardButton(text="⚙️ Приложение"), KeyboardButton(text="⚙️ Настройки"))
     elif is_premium(user_id):
         builder.row(KeyboardButton(text="5 букв"), KeyboardButton(text="6-7 букв"))
+        builder.row(KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Рефералы"))
         builder.row(KeyboardButton(text="💎 Premium активен"))
     else:
         builder.row(KeyboardButton(text="5 букв 🔒"), KeyboardButton(text="6-7 букв"))
+        builder.row(KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Рефералы"))
         builder.row(KeyboardButton(text="💎 Купить Premium"))
     return builder.as_markup(resize_keyboard=True)
-
 
 def get_count_keyboard():
     builder = ReplyKeyboardBuilder()
@@ -209,7 +246,6 @@ def get_count_keyboard():
     builder.row(KeyboardButton(text="100"), KeyboardButton(text="200"))
     builder.row(KeyboardButton(text="🔙 Назад"))
     return builder.as_markup(resize_keyboard=True)
-
 
 def get_topup_keyboard():
     builder = InlineKeyboardBuilder()
@@ -219,7 +255,6 @@ def get_topup_keyboard():
     builder.button(text="✏️ Своё количество", callback_data="topup_custom")
     builder.adjust(1)
     return builder.as_markup()
-
 
 # ---------- Генерация ников ----------
 VOWELS = "aeiouy"
@@ -275,7 +310,6 @@ def generate_random_nick(target_length: int) -> str:
         return name
     return "".join(random.choices(VOWELS + CONSONANTS, k=target_length))
 
-
 def generate_nick_batch(count: int, length_mode: str) -> list[str]:
     if length_mode == "len_5":
         lengths = [5]
@@ -299,7 +333,6 @@ def generate_nick_batch(count: int, length_mode: str) -> list[str]:
         result.append(nick)
     return result
 
-
 # ---------- Telethon ----------
 async def get_client(client_name: str, message: types.Message = None) -> TelegramClient:
     global clients
@@ -309,7 +342,6 @@ async def get_client(client_name: str, message: types.Message = None) -> Telegra
         return None
     data = all_accounts_data[client_name]
     session_path = os.path.join(BASE_DIR, "main_belarus_1_session" if client_name == "main" else f"session_{client_name}")
-    print(f"\n[!] Подключение аккаунта '{client_name}'...")
     client = TelegramClient(session_path, data["API_ID"], data["API_HASH"])
     await client.connect()
     if await client.is_user_authorized():
@@ -343,7 +375,6 @@ async def get_client(client_name: str, message: types.Message = None) -> Telegra
         await client.disconnect()
         return None
 
-
 async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, str]:
     global account_checks
     if account_checks.get(client_name, 0) >= MAX_CHECKS_PER_ACC:
@@ -370,7 +401,6 @@ async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, 
         return False, f"🚨 @{username} — FloodWait! Ждать {e.seconds} сек."
     except Exception as e:
         return False, f"🚨 @{username} — ошибка ({type(e).__name__})"
-
 
 # ---------- Генерация ----------
 async def run_generation_for_user(message: types.Message, count_to_request: int, length_mode: str):
@@ -429,7 +459,6 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
     for j in range(0, len(final_message), 4000):
         await message.answer(final_message[j:j+4000], parse_mode=ParseMode.HTML)
 
-
 # ---------- /q ----------
 async def process_manual_check(message: types.Message):
     user_id = message.from_user.id
@@ -480,7 +509,6 @@ async def process_manual_check(message: types.Message):
     for j in range(0, len(final_message), 4000):
         await message.answer(final_message[j:j+4000], parse_mode=ParseMode.HTML)
 
-
 # ---------- Приложение / настройки ----------
 async def show_app_selection(message: types.Message):
     builder = InlineKeyboardBuilder()
@@ -491,7 +519,6 @@ async def show_app_selection(message: types.Message):
         builder.button(text=f"{current_mark}{display_name} ({checks_left}/200)", callback_data=f"set_app_{name}")
     await message.answer("Выбери аккаунт для проверки:", reply_markup=builder.as_markup())
 
-
 @dp.callback_query(F.data.startswith("set_app_"))
 async def set_app_callback(callback: types.CallbackQuery):
     app_name = callback.data.replace("set_app_", "")
@@ -500,7 +527,6 @@ async def set_app_callback(callback: types.CallbackQuery):
     checks_left = MAX_CHECKS_PER_ACC - account_checks.get(app_name, 0)
     await callback.message.edit_text(f"✅ Выбран аккаунт: <b>{display_name}</b>\n📉 Осталось проверок: {checks_left}/200", parse_mode=ParseMode.HTML)
     await callback.answer()
-
 
 async def show_settings(m: types.Message):
     builder = InlineKeyboardBuilder()
@@ -512,7 +538,6 @@ async def show_settings(m: types.Message):
     builder.adjust(1)
     await m.answer("⚙️ <b>Настройки:</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
 
-
 @dp.callback_query(F.data == "toggle_show_before")
 async def toggle_show_before(callback: types.CallbackQuery):
     user_settings.setdefault(callback.from_user.id, {})
@@ -521,7 +546,6 @@ async def toggle_show_before(callback: types.CallbackQuery):
     save_state()
     await show_settings(callback.message)
     await callback.answer("Обновлено!")
-
 
 @dp.callback_query(F.data == "change_ai")
 async def change_ai(callback: types.CallbackQuery):
@@ -532,12 +556,10 @@ async def change_ai(callback: types.CallbackQuery):
     await callback.message.answer("🧠 Выбери ИИ для генерации:", reply_markup=builder.as_markup())
     await callback.answer()
 
-
 @dp.callback_query(F.data.startswith("ai_"))
 async def set_ai(callback: types.CallbackQuery):
     await callback.message.answer("ℹ️ Смена ИИ в разработке. Пока используется llmf.")
     await callback.answer()
-
 
 @dp.callback_query(F.data == "add_device")
 async def add_device_start(callback: types.CallbackQuery, state: FSMContext):
@@ -551,7 +573,6 @@ async def add_device_start(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(AddAccState.waiting_for_api_id)
     await callback.answer()
 
-
 @dp.message(AddAccState.waiting_for_api_id)
 async def add_acc_api_id(m: types.Message, state: FSMContext):
     if m.text == "/cancel":
@@ -564,7 +585,6 @@ async def add_acc_api_id(m: types.Message, state: FSMContext):
     except:
         await m.answer("API_ID должен быть числом.")
 
-
 @dp.message(AddAccState.waiting_for_api_hash)
 async def add_acc_api_hash(m: types.Message, state: FSMContext):
     if m.text == "/cancel":
@@ -572,7 +592,6 @@ async def add_acc_api_hash(m: types.Message, state: FSMContext):
     await state.update_data(api_hash=m.text.strip())
     await m.answer("Шаг 3/3. Отправь номер телефона (в формате +375...):")
     await state.set_state(AddAccState.waiting_for_phone)
-
 
 @dp.message(AddAccState.waiting_for_phone)
 async def add_acc_phone(m: types.Message, state: FSMContext):
@@ -602,7 +621,6 @@ async def add_acc_phone(m: types.Message, state: FSMContext):
         await client.disconnect()
     await state.clear()
 
-
 @dp.message(AddAccState.waiting_for_code)
 async def add_acc_code(m: types.Message, state: FSMContext):
     if m.text == "/cancel":
@@ -623,29 +641,16 @@ async def add_acc_code(m: types.Message, state: FSMContext):
         await m.answer(f"❌ Ошибка авторизации: {e}")
     await state.clear()
 
-
-# ---------- Оплата Stars и Фейк-режим ----------
+# ---------- Оплата Stars ----------
 async def send_premium_invoice(chat_id: int, user_id: int, is_test: bool = False):
     if user_id in admin_test_mode:
         await process_successful_payment_fake(chat_id, user_id, "premium_purchase", PREMIUM_PRICE_STARS)
         return
-    
     price = TEST_PREMIUM_PRICE_STARS if is_test else PREMIUM_PRICE_STARS
     title = "💎 Тестовый Premium" if is_test else "💎 NickHunter Premium"
     desc = "Тестовая покупка премиума за 1 звезду." if is_test else "Открывает генерацию 5-буквенных ников навсегда."
     payload = "test_premium_purchase" if is_test else "premium_purchase"
-    
-    await bot.send_invoice(
-        chat_id=chat_id,
-        title=title,
-        description=desc,
-        payload=payload,
-        provider_token="",
-        currency="XTR",
-        prices=[LabeledPrice(label="Premium", amount=price)],
-        start_parameter="premium",
-    )
-
+    await bot.send_invoice(chat_id=chat_id, title=title, description=desc, payload=payload, provider_token="", currency="XTR", prices=[LabeledPrice(label="Premium", amount=price)], start_parameter="premium")
 
 async def send_topup_invoice(chat_id: int, requests: int, user_id: int):
     stars = calc_stars_for_requests(requests)
@@ -655,122 +660,151 @@ async def send_topup_invoice(chat_id: int, requests: int, user_id: int):
     if user_id in admin_test_mode:
         await process_successful_payment_fake(chat_id, user_id, f"topup_{requests}", stars)
         return
-    await bot.send_invoice(
-        chat_id=chat_id,
-        title=f"⚡ Пополнение запросов ({requests})",
-        description=f"{requests} проверок ников. Цена: {stars} ⭐.",
-        payload=f"topup_{requests}",
-        provider_token="",
-        currency="XTR",
-        prices=[LabeledPrice(label=f"{requests} запросов", amount=stars)],
-        start_parameter="topup",
-    )
-
+    await bot.send_invoice(chat_id=chat_id, title=f"⚡ Пополнение запросов ({requests})", description=f"{requests} проверок ников. Цена: {stars} ⭐.", payload=f"topup_{requests}", provider_token="", currency="XTR", prices=[LabeledPrice(label=f"{requests} запросов", amount=stars)], start_parameter="topup")
 
 async def process_successful_payment_fake(chat_id: int, user_id: int, payload: str, total: int):
     if payload in ("premium_purchase", "test_premium_purchase"):
         user_premium.add(user_id)
         save_state()
-        await bot.send_message(
-            chat_id=chat_id,
-            text=f"💎 <b>Premium активирован! (ТЕСТ)</b>\n\n"
-                 f"Теперь тебе доступна генерация ников <b>5 букв</b>.\n"
-                 f"Списано: {total} ⭐ (Фейк)",
-            reply_markup=get_reply_keyboard(user_id),
-            parse_mode=ParseMode.HTML
-        )
+        await bot.send_message(chat_id, f"💎 <b>Premium активирован! (ТЕСТ)</b>\n\nСписано: {total} ⭐ (Фейк)", reply_markup=get_reply_keyboard(user_id), parse_mode=ParseMode.HTML)
     elif payload.startswith("topup_"):
-        try:
-            requests = int(payload.replace("topup_", ""))
-        except ValueError:
-            requests = 0
+        try: requests = int(payload.replace("topup_", ""))
+        except ValueError: requests = 0
         if requests > 0:
             user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + requests
             save_state()
-            await bot.send_message(
-                chat_id=chat_id,
-                text=f"⚡ <b>Запросы зачислены! (ТЕСТ)</b>\n\n"
-                     f"+{requests} запросов. Всего: {user_extra_requests[user_id]}.\n"
-                     f"Списано: {total} ⭐ (Фейк)",
-                reply_markup=get_reply_keyboard(user_id),
-                parse_mode=ParseMode.HTML
-            )
-
+            await bot.send_message(chat_id, f"⚡ <b>Запросы зачислены! (ТЕСТ)</b>\n\n+{requests} запросов. Всего: {user_extra_requests[user_id]}.\nСписано: {total} ⭐ (Фейк)", reply_markup=get_reply_keyboard(user_id), parse_mode=ParseMode.HTML)
 
 @dp.pre_checkout_query()
 async def process_pre_checkout(pre_checkout_q: types.PreCheckoutQuery):
     await pre_checkout_q.answer(ok=True)
-
 
 @dp.message(F.successful_payment)
 async def process_successful_payment(message: types.Message):
     payload = message.successful_payment.invoice_payload
     user_id = message.from_user.id
     total = message.successful_payment.total_amount
-
     if payload in ("premium_purchase", "test_premium_purchase"):
         user_premium.add(user_id)
         save_state()
-        await message.answer(
-            f"💎 <b>Premium активирован!</b>\n\n"
-            f"Теперь тебе доступна генерация ников <b>5 букв</b>.\n"
-            f"Списано: {total} ⭐",
-            reply_markup=get_reply_keyboard(user_id),
-            parse_mode=ParseMode.HTML
-        )
+        await message.answer(f"💎 <b>Premium активирован!</b>\n\nТеперь доступна генерация ников <b>5 букв</b>.\nСписано: {total} ⭐", reply_markup=get_reply_keyboard(user_id), parse_mode=ParseMode.HTML)
     elif payload.startswith("topup_"):
-        try:
-            requests = int(payload.replace("topup_", ""))
-        except ValueError:
-            requests = 0
+        try: requests = int(payload.replace("topup_", ""))
+        except ValueError: requests = 0
         if requests > 0:
             user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + requests
             save_state()
-            await message.answer(
-                f"⚡ <b>Запросы зачислены!</b>\n\n"
-                f"+{requests} запросов. Всего дополнительных: {user_extra_requests[user_id]}.\n"
-                f"Списано: {total} ⭐",
-                reply_markup=get_reply_keyboard(user_id),
-                parse_mode=ParseMode.HTML
-            )
-    else:
-        await message.answer(f"✅ Платёж получен: {total} ⭐. Payload: {payload}")
+            await message.answer(f"⚡ <b>Запросы зачислены!</b>\n\n+{requests} запросов. Всего: {user_extra_requests[user_id]}.\nСписано: {total} ⭐", reply_markup=get_reply_keyboard(user_id), parse_mode=ParseMode.HTML)
 
-
-# ---------- Старт ----------
+# ---------- СТАРТ И ПОДПИСКА ----------
+@dp.message(Command("start"))
 async def start(m: types.Message, state: FSMContext):
     await state.clear()
     user_id = m.from_user.id
-    if is_admin_mode(user_id):
-        await m.answer(
-            "👋 <b>Привет, админ!</b>\n\n"
-            "У тебя полный доступ. Кнопки внизу — выбирай длину и запускай генерацию.\n\n"
-            "📋 Проверка своих ников:\n<code>/q ник1, ник2, ник3</code>",
-            reply_markup=get_reply_keyboard(user_id),
-            parse_mode=ParseMode.HTML
-        )
-    else:
-        left = get_requests_left(user_id)
-        premium_status = "💎 Premium активен" if is_premium(user_id) else "🔒 Premium не куплен"
+    
+    if user_id not in all_users:
+        all_users.add(user_id)
+        save_state()
+
+    args = m.text.split()
+    if len(args) > 1 and args[1].startswith("ref_") and user_id not in referred_by:
+        ref_id = int(args[1].replace("ref_", ""))
+        if ref_id != user_id:
+            referred_by[user_id] = ref_id
+            save_state()
+            try:
+                await bot.send_message(ref_id, f"🎉 По твоей ссылке зашёл новый пользователь! Если он подпишется на каналы, ты получишь +2 запроса.")
+            except:
+                pass
+
+    if not await check_subscriptions(user_id):
         await m.answer(
             "👋 <b>Добро пожаловать в NickHunter!</b>\n\n"
-            "🤖 Я генерирую случайные, но читаемые никнеймы и проверяю их на занятость в Telegram.\n\n"
-            f"{premium_status}\n"
-            f"📊 <b>Запросов осталось:</b> {left} (дневной лимит 10 + докупленные)\n\n"
-            "🔒 Длина <b>5 букв</b> доступна только с Premium (30 ⭐).\n"
-            "🆓 Длина <b>6-7 букв</b> — 10 запросов/день бесплатно.\n\n"
-            "📋 Проверка своих ников:\n<code>/q ник1, ник2, ник3</code>",
-            reply_markup=get_reply_keyboard(user_id),
+            "Чтобы начать пользоваться ботом, подпишись на наши каналы:",
+            reply_markup=get_sub_keyboard(),
             parse_mode=ParseMode.HTML
         )
+        return
 
+    if is_admin_mode(user_id):
+        await m.answer("👋 <b>Привет, админ!</b>\n\nКнопки внизу — выбирай длину.", reply_markup=get_reply_keyboard(user_id), parse_mode=ParseMode.HTML)
+        return
 
-# ---------- Выбор длины ----------
+    left = get_requests_left(user_id)
+    premium_status = "💎 Premium активен" if is_premium(user_id) else "🔒 Premium не куплен"
+    await m.answer(
+        "👋 <b>Добро пожаловать в NickHunter!</b>\n\n"
+        "🤖 Я генерирую случайные ники и проверяю их на занятость в Telegram.\n\n"
+        f"{premium_status}\n"
+        f"📊 <b>Запросов осталось:</b> {left}\n\n"
+        "📋 Проверка своих ников:\n<code>/q ник1, ник2, ник3</code>",
+        reply_markup=get_reply_keyboard(user_id),
+        parse_mode=ParseMode.HTML
+    )
+
+@dp.callback_query(F.data == "check_sub")
+async def check_sub_callback(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    if not await check_subscriptions(user_id):
+        await callback.answer("❌ Ты подписался не на все каналы! Попробуй ещё раз.", show_alert=True)
+        return
+    
+    # Выдача реферального бонуса, если юзер пришел по ссылке
+    if user_id in referred_by:
+        ref_id = referred_by[user_id]
+        # Проверка, чтобы не начислить дважды
+        if user_id not in [u for u in referred_by if referred_by[u] == ref_id and u in all_users]: 
+            user_extra_requests[ref_id] = user_extra_requests.get(ref_id, 0) + 2
+            user_referrals[ref_id] = user_referrals.get(ref_id, 0) + 1
+            save_state()
+            try:
+                await bot.send_message(ref_id, f"🎉 Твой друг подписался на каналы! Тебе начислено +2 запроса.")
+            except: pass
+
+    await callback.message.delete()
+    await callback.message.answer("✅ <b>Отлично! Подписка подтверждена.</b>", reply_markup=get_reply_keyboard(user_id), parse_mode=ParseMode.HTML)
+    await callback.answer()
+
+# ---------- ПРОФИЛЬ И РЕФЕРАЛЫ ----------
+@dp.message(F.text == "👤 Профиль")
+async def profile_menu(m: types.Message):
+    user_id = m.from_user.id
+    left = get_requests_left(user_id)
+    prem = "✅ Активен" if is_premium(user_id) else "❌ Нет"
+    refs = user_referrals.get(user_id, 0)
+    
+    text = (
+        f"👤 <b>Твой профиль:</b>\n\n"
+        f"🆔 ID: <code>{user_id}</code>\n"
+        f"📊 Запросов: <b>{left}</b>\n"
+        f"💎 Premium: <b>{prem}</b>\n"
+        f"🎁 Приглашено друзей: <b>{refs}</b>\n"
+    )
+    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_reply_keyboard(user_id))
+
+@dp.message(F.text == "🎁 Рефералы")
+async def reflinks_menu(m: types.Message):
+    user_id = m.from_user.id
+    bot_info = await bot.get_me()
+    ref_link = f"https://t.me/{bot_info.username}?start=ref_{user_id}"
+    
+    text = (
+        f"🎁 <b>Реферальная система</b>\n\n"
+        f"Приглашай друзей и получай бонусы!\n"
+        f"<b>1 друг = +2 запроса</b> (начисляется, когда друг подпишется на обязательные каналы).\n\n"
+        f"🔗 <b>Твоя ссылка:</b>\n<code>{ref_link}</code>\n\n"
+        f"👥 Приглашено тобой: <b>{user_referrals.get(user_id, 0)}</b> чел."
+    )
+    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_reply_keyboard(user_id))
+
+# ---------- ОСТАЛЬНЫЕ ОБРАБОТЧИКИ ----------
 async def handle_text(m: types.Message, state: FSMContext):
     text = m.text
     user_id = m.from_user.id
+    
+    if text in ["👤 Профиль", "🎁 Рефералы"]:
+        return
 
-    # 5 букв
     if text in ["5 букв", "5 букв 🔒"]:
         if not is_premium(user_id):
             builder = InlineKeyboardBuilder()
@@ -778,82 +812,46 @@ async def handle_text(m: types.Message, state: FSMContext):
             if is_admin_mode(user_id):
                 builder.button(text=f"🧪 Тест Premium — {TEST_PREMIUM_PRICE_STARS} ⭐", callback_data="buy_test_premium")
             builder.adjust(1)
-            await m.answer(
-                "🔒 <b>Длина 5 букв доступна только с Premium.</b>\n\n"
-                f"Стоимость: <b>{PREMIUM_PRICE_STARS} ⭐</b> (навсегда).\n"
-                "Оформи подписку, чтобы открыть короткие ники.",
-                reply_markup=builder.as_markup(),
-                parse_mode=ParseMode.HTML
-            )
+            await m.answer("🔒 <b>Длина 5 букв доступна только с Premium.</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
             return
         user_length_mode[user_id] = "len_5"
         if not is_admin_mode(user_id):
-            await m.answer(
-                f"📏 Выбрана длина: <b>5 букв</b>\n\n"
-                f"✏️ Напиши, <b>сколько</b> ников сгенерировать (число).",
-                reply_markup=types.ReplyKeyboardRemove(),
-                parse_mode=ParseMode.HTML
-            )
+            await m.answer(f"📏 Выбрана длина: <b>5 букв</b>\n\n✏️ Напиши, <b>сколько</b> ников сгенерировать:", reply_markup=types.ReplyKeyboardRemove(), parse_mode=ParseMode.HTML)
             await state.set_state(CountState.waiting_for_count)
         else:
-            await m.answer(
-                f"📏 Выбрана длина: <b>5 букв</b>\n\nТеперь выбери <b>количество</b>:",
-                reply_markup=get_count_keyboard(),
-                parse_mode=ParseMode.HTML
-            )
+            await m.answer(f"📏 Выбрана длина: <b>5 букв</b>\n\nТеперь выбери <b>количество</b>:", reply_markup=get_count_keyboard(), parse_mode=ParseMode.HTML)
         return
 
-    # 6-7 букв
     if text == "6-7 букв":
         user_length_mode[user_id] = "len_6_7"
         if not is_admin_mode(user_id):
             left = get_requests_left(user_id)
-            await m.answer(
-                f"📏 Выбрана длина: <b>6-7 букв</b>\n"
-                f"📊 Осталось запросов: <b>{left}</b>\n\n"
-                f"✏️ Напиши, <b>сколько</b> ников сгенерировать (число).",
-                reply_markup=types.ReplyKeyboardRemove(),
-                parse_mode=ParseMode.HTML
-            )
+            await m.answer(f"📏 Выбрана длина: <b>6-7 букв</b>\n📊 Осталось запросов: <b>{left}</b>\n\n✏️ Напиши, <b>сколько</b> ников сгенерировать:", reply_markup=types.ReplyKeyboardRemove(), parse_mode=ParseMode.HTML)
             await state.set_state(CountState.waiting_for_count)
         else:
-            await m.answer(
-                f"📏 Выбрана длина: <b>6-7 букв</b>\n\nТеперь выбери <b>количество</b>:",
-                reply_markup=get_count_keyboard(),
-                parse_mode=ParseMode.HTML
-            )
+            await m.answer(f"📏 Выбрана длина: <b>6-7 букв</b>\n\nТеперь выбери <b>количество</b>:", reply_markup=get_count_keyboard(), parse_mode=ParseMode.HTML)
         return
 
-    # 9-12 букв
     if text == "9-12 букв":
         if not is_admin_mode(user_id):
             return
         user_length_mode[user_id] = "len_9_12"
-        await m.answer(
-            f"📏 Выбрана длина: <b>9-12 букв</b>\n\nТеперь выбери <b>количество</b>:",
-            reply_markup=get_count_keyboard(),
-            parse_mode=ParseMode.HTML
-        )
+        await m.answer(f"📏 Выбрана длина: <b>9-12 букв</b>\n\nТеперь выбери <b>количество</b>:", reply_markup=get_count_keyboard(), parse_mode=ParseMode.HTML)
         return
 
-    # Кнопка "Купить Premium"
     if text == "💎 Купить Premium":
         builder = InlineKeyboardBuilder()
         builder.button(text=f"💎 Купить Premium — {PREMIUM_PRICE_STARS} ⭐", callback_data="buy_premium")
         if is_admin_mode(user_id):
             builder.button(text=f"🧪 Тест Premium — {TEST_PREMIUM_PRICE_STARS} ⭐", callback_data="buy_test_premium")
         builder.adjust(1)
-        await m.answer(
-            "Выбери вариант покупки:",
-            reply_markup=builder.as_markup()
-        )
+        await m.answer("Выбери вариант покупки:", reply_markup=builder.as_markup())
         return
 
     if text == "💎 Premium активен":
         await m.answer("💎 У тебя уже активен Premium. Доступна длина 5 букв.", reply_markup=get_reply_keyboard(user_id))
         return
 
-    # Готовые количества (админ)
     if text in ["10", "30", "50", "100", "200"]:
         if user_id not in user_length_mode:
             await m.answer("⚠️ Сначала выбери длину ников.", reply_markup=get_reply_keyboard(user_id))
@@ -884,15 +882,10 @@ async def handle_text(m: types.Message, state: FSMContext):
         await show_admin_panel(m)
         return
 
-    if text == "🔙 В главное меню" and is_admin_mode(user_id):
-        await m.answer("Главное меню.", reply_markup=get_reply_keyboard(user_id))
-        return
-
     if state and (await state.get_state()) == CountState.waiting_for_count.state:
         return
 
     await m.answer("Используй кнопки внизу или команду /q для проверки своих ников.", reply_markup=get_reply_keyboard(user_id))
-
 
 @dp.message(CountState.waiting_for_count)
 async def handle_count_input(m: types.Message, state: FSMContext):
@@ -917,16 +910,8 @@ async def handle_count_input(m: types.Message, state: FSMContext):
         builder.button(text=f"⚡ Докупить {short} запросов — {calc_stars_for_requests(short)} ⭐", callback_data=f"topup_buy_{short}")
         builder.button(text="⚡ Другой пакет", callback_data="topup_menu")
         builder.adjust(1)
-        await m.answer(
-            f"⛔️ <b>Недостаточно запросов.</b>\n\n"
-            f"Ты запросил <b>{requested}</b>, а осталось <b>{left}</b>.\n"
-            f"Не хватает: <b>{short}</b>.\n\n"
-            f"Докупи запросы — они не сгорают и суммируются с дневным лимитом.",
-            reply_markup=builder.as_markup(),
-            parse_mode=ParseMode.HTML
-        )
+        await m.answer(f"⛔️ <b>Недостаточно запросов.</b>\n\nТы запросил <b>{requested}</b>, а осталось <b>{left}</b>.\nНе хватает: <b>{short}</b>.", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
         await state.clear()
-        await m.answer("Выбери длину снова.", reply_markup=get_reply_keyboard(user_id))
         return
 
     length_mode = user_length_mode.get(user_id, "len_6_7")
@@ -935,13 +920,11 @@ async def handle_count_input(m: types.Message, state: FSMContext):
     consume_requests(user_id, requested)
     await run_generation_for_user(m, requested, length_mode)
 
-
 # ---------- Пополнение ----------
 @dp.callback_query(F.data == "buy_premium")
 async def buy_premium(callback: types.CallbackQuery):
     await send_premium_invoice(callback.message.chat.id, callback.from_user.id, is_test=False)
     await callback.answer()
-
 
 @dp.callback_query(F.data == "buy_test_premium")
 async def buy_test_premium(callback: types.CallbackQuery):
@@ -951,29 +934,15 @@ async def buy_test_premium(callback: types.CallbackQuery):
     await send_premium_invoice(callback.message.chat.id, callback.from_user.id, is_test=True)
     await callback.answer()
 
-
 @dp.callback_query(F.data == "topup_requests")
 async def topup_requests(callback: types.CallbackQuery):
-    await callback.message.answer(
-        "⚡ <b>Пополнение запросов</b>\n\n"
-        "Выбери пакет или введи своё количество.\n"
-        "Чем больше — тем дешевле цена за 1 запрос:",
-        reply_markup=get_topup_keyboard(),
-        parse_mode=ParseMode.HTML
-    )
+    await callback.message.answer("⚡ <b>Пополнение запросов</b>\n\nВыбери пакет или введи своё количество:", reply_markup=get_topup_keyboard(), parse_mode=ParseMode.HTML)
     await callback.answer()
-
 
 @dp.callback_query(F.data == "topup_menu")
 async def topup_menu(callback: types.CallbackQuery):
-    await callback.message.answer(
-        "⚡ <b>Пополнение запросов</b>\n\n"
-        "Выбери пакет или введи своё количество:",
-        reply_markup=get_topup_keyboard(),
-        parse_mode=ParseMode.HTML
-    )
+    await callback.message.answer("⚡ <b>Пополнение запросов</b>\n\nВыбери пакет или введи своё количество:", reply_markup=get_topup_keyboard(), parse_mode=ParseMode.HTML)
     await callback.answer()
-
 
 @dp.callback_query(F.data.startswith("topup_buy_"))
 async def topup_buy(callback: types.CallbackQuery):
@@ -988,18 +957,11 @@ async def topup_buy(callback: types.CallbackQuery):
     await send_topup_invoice(callback.message.chat.id, requests, callback.from_user.id)
     await callback.answer()
 
-
 @dp.callback_query(F.data == "topup_custom")
 async def topup_custom(callback: types.CallbackQuery, state: FSMContext):
-    await callback.message.answer(
-        "✏️ Напиши, сколько запросов хочешь купить (число).\n"
-        "Чем больше — тем дешевле за 1 запрос.\n"
-        "Например: <code>13</code> → 11 ⭐ (≈0.85 ⭐ за запрос).",
-        parse_mode=ParseMode.HTML
-    )
+    await callback.message.answer("✏️ Напиши, сколько запросов хочешь купить (число).\nНапример: <code>13</code>", parse_mode=ParseMode.HTML)
     await state.set_state(TopupState.waiting_for_custom_amount)
     await callback.answer()
-
 
 @dp.message(TopupState.waiting_for_custom_amount)
 async def topup_custom_amount(m: types.Message, state: FSMContext):
@@ -1016,15 +978,7 @@ async def topup_custom_amount(m: types.Message, state: FSMContext):
     await state.clear()
     builder = InlineKeyboardBuilder()
     builder.button(text=f"✅ Оплатить {stars} ⭐", callback_data=f"topup_buy_{requests}")
-    await m.answer(
-        f"⚡ <b>Пакет: {requests} запросов</b>\n"
-        f"Стоимость: <b>{stars} ⭐</b>\n"
-        f"Цена за 1 запрос: ≈{stars/requests:.2f} ⭐\n\n"
-        f"Подтверди оплату:",
-        reply_markup=builder.as_markup(),
-        parse_mode=ParseMode.HTML
-    )
-
+    await m.answer(f"⚡ <b>Пакет: {requests} запросов</b>\nСтоимость: <b>{stars} ⭐</b>\n\nПодтверди оплату:", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
 
 # ---------- Промт (админ) ----------
 async def prompt_menu(m: types.Message, state: FSMContext):
@@ -1035,13 +989,7 @@ async def prompt_menu(m: types.Message, state: FSMContext):
     builder = InlineKeyboardBuilder()
     builder.button(text="✏️ Изменить промт", callback_data="edit_prompt")
     builder.button(text="🔙 Назад", callback_data="cancel_prompt")
-    await m.answer(
-        f"✍️ <b>Твой текущий промт:</b>\n\n<code>{current_prompt}</code>\n\n"
-        f"Нажми «Изменить промт», чтобы задать новый текст.",
-        parse_mode=ParseMode.HTML,
-        reply_markup=builder.as_markup()
-    )
-
+    await m.answer(f"✍️ <b>Твой текущий промт:</b>\n\n<code>{current_prompt}</code>\n\nНажми «Изменить промт», чтобы задать новый текст.", parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
 
 @dp.callback_query(F.data == "cancel_prompt")
 async def cancel_prompt(callback: types.CallbackQuery):
@@ -1049,13 +997,11 @@ async def cancel_prompt(callback: types.CallbackQuery):
     await callback.message.answer("Действие отменено.", reply_markup=get_reply_keyboard(callback.from_user.id))
     await callback.answer()
 
-
 @dp.callback_query(F.data == "edit_prompt")
 async def edit_prompt(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer("Отправь мне новый текст промта.")
     await state.set_state(PromptState.waiting_for_prompt)
     await callback.answer()
-
 
 @dp.message(PromptState.waiting_for_prompt)
 async def set_prompt(m: types.Message, state: FSMContext):
@@ -1067,35 +1013,58 @@ async def set_prompt(m: types.Message, state: FSMContext):
     await m.answer(f"📝 <b>Твой новый промт:</b>\n\n<code>{m.text}</code>\n\nПодтверди кнопкой ниже.", parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
     await state.clear()
 
-
 @dp.callback_query(F.data == "confirm_prompt")
 async def confirm_prompt(callback: types.CallbackQuery):
     await callback.message.edit_text("✅ Промт подтвержден и сохранен!", reply_markup=None)
     await callback.message.answer("Вернул клавиатуру.", reply_markup=get_reply_keyboard(callback.from_user.id))
     await callback.answer()
 
-
-# ---------- Админ-панель ----------
+# ---------- Админ-панель и Рассылка ----------
 async def show_admin_panel(m: types.Message):
     builder = InlineKeyboardBuilder()
     builder.button(text="⚙️ Приложение (аккаунты)", callback_data="adm_app")
     builder.button(text="✍️ Мой промт", callback_data="adm_prompt")
     builder.button(text="⚙️ Настройки", callback_data="adm_settings")
     builder.button(text="📊 Статистика лимитов", callback_data="adm_stats")
-    
-    # НОВАЯ КНОПКА ДЛЯ ТЕСТА ПРЕМИУМА
-    builder.button(text=f"🧪 Купить тестовый Premium ({TEST_PREMIUM_PRICE_STARS} ⭐)", callback_data="adm_buy_test_premium")
-    
+    builder.button(text=f"🧪 Тест Premium ({TEST_PREMIUM_PRICE_STARS} ⭐)", callback_data="adm_buy_test_premium")
+    builder.button(text="📢 Рассылка", callback_data="adm_broadcast")
     builder.button(text="👤 Режим пользователя", callback_data="adm_user_mode")
-    
     test_status = "Вкл 🧪" if m.from_user.id in admin_test_mode else "Выкл ❌"
     builder.button(text=f"🔮 Фейк-звёзды: {test_status}", callback_data="adm_toggle_fake")
-    
     builder.adjust(1)
     await m.answer("🛠 <b>Админ-панель</b>\n\nВыбери раздел:", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
 
+@dp.callback_query(F.data == "adm_broadcast")
+async def adm_broadcast_start(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await callback.message.answer("📢 Отправь мне текст сообщения для рассылки (можно с фото/видео):\n/cancel для отмены.")
+    await state.set_state(BroadcastState.waiting_for_message)
+    await callback.answer()
 
-# --- НОВЫЙ ОБРАБОТЧИК ДЛЯ ТЕСТА ПРЕМИУМА ИЗ АДМИНКИ ---
+@dp.message(BroadcastState.waiting_for_message)
+async def adm_broadcast_send(m: types.Message, state: FSMContext):
+    if m.text == "/cancel":
+        await state.clear()
+        await m.answer("Отменено.", reply_markup=get_reply_keyboard(m.from_user.id))
+        return
+    
+    await state.clear()
+    success, fail = 0, 0
+    status_msg = await m.answer(f"⏳ Начинаю рассылку на {len(all_users)} пользователей...")
+    
+    for uid in all_users:
+        try:
+            await m.copy_to(chat_id=uid)
+            success += 1
+            await asyncio.sleep(0.05) # Защита от FloodWait
+        except Exception:
+            fail += 1
+            
+    await status_msg.edit_text(f"✅ <b>Рассылка завершена!</b>\n\nУспешно: {success}\nОшибок: {fail}", parse_mode=ParseMode.HTML)
+    await m.answer("Вернул клавиатуру.", reply_markup=get_reply_keyboard(m.from_user.id))
+
 @dp.callback_query(F.data == "adm_buy_test_premium")
 async def adm_buy_test_premium(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -1103,7 +1072,6 @@ async def adm_buy_test_premium(callback: types.CallbackQuery):
         return
     await send_premium_invoice(callback.message.chat.id, callback.from_user.id, is_test=True)
     await callback.answer()
-
 
 @dp.callback_query(F.data == "adm_app")
 async def adm_app(callback: types.CallbackQuery):
@@ -1113,7 +1081,6 @@ async def adm_app(callback: types.CallbackQuery):
     await show_app_selection(callback.message)
     await callback.answer()
 
-
 @dp.callback_query(F.data == "adm_prompt")
 async def adm_prompt(callback: types.CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
@@ -1121,7 +1088,6 @@ async def adm_prompt(callback: types.CallbackQuery, state: FSMContext):
         return
     await prompt_menu(callback.message, state)
     await callback.answer()
-
 
 @dp.callback_query(F.data == "adm_settings")
 async def adm_settings(callback: types.CallbackQuery):
@@ -1131,22 +1097,19 @@ async def adm_settings(callback: types.CallbackQuery):
     await show_settings(callback.message)
     await callback.answer()
 
-
 @dp.callback_query(F.data == "adm_stats")
 async def adm_stats(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
-    lines = ["📊 <b>Статистика:</b>\n"]
+    lines = [f"📊 <b>Статистика:</b>\n👥 Всего пользователей: {len(all_users)}\n"]
     for name, data in all_accounts_data.items():
         display_name = data.get("NAME", name)
         left = MAX_CHECKS_PER_ACC - account_checks.get(name, 0)
         lines.append(f"· {display_name}: {left}/{MAX_CHECKS_PER_ACC}")
     lines.append(f"\n💎 Premium-юзеров: {len(user_premium)}")
-    lines.append(f"⚡ Юзеров с докупленными запросами: {len(user_extra_requests)}")
     await callback.message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
     await callback.answer()
-
 
 @dp.callback_query(F.data == "adm_toggle_fake")
 async def adm_toggle_fake(callback: types.CallbackQuery):
@@ -1158,9 +1121,8 @@ async def adm_toggle_fake(callback: types.CallbackQuery):
         await callback.answer("Фейк-звёзды выключены")
     else:
         admin_test_mode.add(callback.from_user.id)
-        await callback.answer("Фейк-звёзды включены! Покупки будут бесплатными.")
+        await callback.answer("Фейк-звёзды включены!")
     await show_admin_panel(callback.message)
-
 
 @dp.callback_query(F.data == "adm_user_mode")
 async def adm_user_mode(callback: types.CallbackQuery):
@@ -1168,15 +1130,8 @@ async def adm_user_mode(callback: types.CallbackQuery):
         await callback.answer("Нет доступа", show_alert=True)
         return
     admin_user_mode.add(callback.from_user.id)
-    await callback.message.answer(
-        "👤 <b>Режим пользователя включен!</b>\n\n"
-        "Админ-кнопки скрыты, работают лимиты и платные функции.\n"
-        "Чтобы выключить, отправь команду /offadv",
-        reply_markup=get_reply_keyboard(callback.from_user.id),
-        parse_mode=ParseMode.HTML
-    )
+    await callback.message.answer("👤 <b>Режим пользователя включен!</b>\n\nЧтобы выключить, отправь команду /offadv", reply_markup=get_reply_keyboard(callback.from_user.id), parse_mode=ParseMode.HTML)
     await callback.answer()
-
 
 @dp.message(Command("offadv"))
 async def offadv_command(message: types.Message, state: FSMContext):
@@ -1188,20 +1143,21 @@ async def offadv_command(message: types.Message, state: FSMContext):
     if user_id in admin_user_mode:
         admin_user_mode.remove(user_id)
         await state.clear()
-        await message.answer(
-            "🛠 <b>Режим пользователя выключен.</b>\n\n"
-            "Ты снова админ. Админ-панель вернулась.",
-            reply_markup=get_reply_keyboard(user_id),
-            parse_mode=ParseMode.HTML
-        )
+        await message.answer("🛠 <b>Режим пользователя выключен.</b>\n\nТы снова админ.", reply_markup=get_reply_keyboard(user_id), parse_mode=ParseMode.HTML)
     else:
         await message.answer("Ты сейчас не в режиме пользователя.", reply_markup=get_reply_keyboard(user_id))
 
+# ---------- Логирование в канал ----------
+async def send_log(text: str):
+    try:
+        await bot.send_message(LOG_CHANNEL_ID, text, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        print(f"[!] Не удалось отправить лог в канал: {e}")
 
 # ---------- Запуск ----------
 async def main():
     print("Запуск бота...")
-    load_state()  # Загружаем данные при старте
+    load_state()
     
     try:
         llmf.chat("test", model="fast")
@@ -1215,8 +1171,10 @@ async def main():
     dp.message.register(handle_text)
 
     print("Бот запущен!")
+    
+    await send_log("🤖 <b>Бот успешно запущен и готов к работе!</b>")
+    
     await dp.start_polling(bot)
-
 
 if __name__ == "__main__":
     asyncio.run(main())
