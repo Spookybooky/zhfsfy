@@ -338,7 +338,7 @@ async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, 
     if account_checks.get(client_name, 0) >= MAX_CHECKS_PER_ACC: return False, f"🚨 Лимит проверок исчерпан."
     tg_client = clients.get(client_name)
     if not tg_client: 
-        return False, f"🚨 Ошибка: аккаунт '{client_name}' не подключен! Сначала сгенерируйте ники, чтобы бот авторизовался."
+        return False, f"🚨 Ошибка: аккаунт не подключен."
     if username.endswith('_bot'): return False, f"❌ @{username} — занят (бот)"
     try:
         await tg_client(functions.contacts.ResolveUsernameRequest(username=username))
@@ -497,7 +497,12 @@ async def eval_input(m: types.Message, state: FSMContext):
     
     await state.clear()
     score, details = await evaluate_username(username)
-    is_free, status_text = await check_username_via_tg(username, user_selected_app.get(m.from_user.id, "main"))
+    
+    # Проверка статуса (если аккаунт не подключен, просто пропускаем проверку ТГ)
+    client_name = user_selected_app.get(m.from_user.id, "main")
+    status_text = "Не проверено (аккаунт не подключен)"
+    if client_name in clients:
+        is_free, status_text = await check_username_via_tg(username, client_name)
     
     text = (
         f"⚖️ <b>Оценка юзернейма @{username}</b>\n\n"
@@ -515,7 +520,7 @@ async def profile_menu(m: types.Message):
     refs = user_referrals.get(m.from_user.id, 0)
     await m.answer(f"👤 <b>Твой профиль:</b>\n\n🆔 ID: <code>{m.from_user.id}</code>\n📊 Запросов: <b>{left}</b>\n💎 Premium: <b>{prem}</b>\n🎁 Друзей: <b>{refs}</b>", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
 
-# ---------- РЕФЕРАЛЫ (ОТДЕЛЬНО) ----------
+# ---------- РЕФЕРАЛЫ ----------
 @dp.message(F.text == "🎁 Рефералы")
 async def referrals_menu(m: types.Message):
     user_id = m.from_user.id
@@ -527,14 +532,27 @@ async def referrals_menu(m: types.Message):
 # ---------- TIKTOK ЗАДАНИЯ ----------
 @dp.message(F.text == "📸 TikTok Задания")
 async def tiktok_menu(m: types.Message, state: FSMContext):
-    await m.answer(
+    text = (
         "📸 <b>Задание: Реклама в TikTok</b>\n\n"
-        "Оставь комментарий под нашим видео, сделай скриншот и отправь его сюда.\n\n"
-        "💰 <b>Награда:</b> до 10 запросов (решает модератор)\n\n"
-        "Отправь скриншот (можно несколько):",
-        reply_markup=types.ReplyKeyboardRemove(),
-        parse_mode=ParseMode.HTML
+        "🎯 <b>Условие:</b> писать под видео <b>Генератор юзернеймов</b>\n\n"
+        "📋 <b>Инструкция:</b>\n"
+        "1️⃣ Заходим в TikTok и нажимаем поиск\n"
+        "2️⃣ Вводим одно из этих слов (нажми, чтобы скопировать):\n"
+        "<code>Генератор юзернеймов</code>\n"
+        "<code>Генератор username tg</code>\n\n"
+        "3️⃣ Заходим в комментарии под <b>чужими</b> популярными видео (желательно где мало рекламы) и пишем один из вариантов:\n"
+        "<code>Генерировал тут @spookyelitebot</code>\n"
+        "<code>Лучший генератор юзеров @spookyelitebot</code>\n\n"
+        "⚠️ <b>Условия:</b>\n"
+        "• Писать только под <b>новыми</b> и <b>популярными</b> видео\n"
+        "• Желательно туда, где <b>мало другой рекламы</b>\n"
+        "• Скриншот должен быть чётким и видно твой комментарий\n\n"
+        "📸 <b>Как сдать:</b>\n"
+        "Сделай скриншот своего комментария и отправь его сюда.\n\n"
+        "⏳ <b>Проверка:</b> от 1 часа до 24 часов. Как только модератор проверит — запросы придут автоматически!"
     )
+    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=types.ReplyKeyboardRemove())
+    await m.answer("Отправь скриншот (можно несколько):")
     await state.set_state(ScreenshotState.waiting_for_screenshot)
 
 @dp.message(ScreenshotState.waiting_for_screenshot, F.photo | F.document)
@@ -588,7 +606,7 @@ async def handle_screenshot(m: types.Message, state: FSMContext):
 async def handle_screenshot_wrong(m: types.Message):
     await m.answer("⚠️ Пожалуйста, отправь именно фото (скриншот).")
 
-# ---------- ОБРАБОТКА ЗАЯВОК (ИНЛАЙН КНОПКИ В КАНАЛЕ) ----------
+# ---------- ОБРАБОТКА ЗАЯВОК ----------
 @dp.callback_query(F.data.startswith("approve_"))
 async def approve_request(callback: types.CallbackQuery):
     user_id = int(callback.data.split("_")[1])
@@ -610,7 +628,7 @@ async def reject_request(callback: types.CallbackQuery):
     except: pass
     await callback.answer("Отклонено!")
 
-# ---------- АНОНИМНЫЙ ОТВЕТ ИЗ ЛС ----------
+# ---------- АНОНИМНЫЙ ОТВЕТ ----------
 @dp.callback_query(F.data.startswith("reply_"))
 async def reply_to_user_start(callback: types.CallbackQuery, state: FSMContext):
     user_id = int(callback.data.split("_")[1])
@@ -643,7 +661,7 @@ async def reply_to_user_send(m: types.Message, state: FSMContext):
     await state.clear()
     admin_reply_state.pop(admin_id, None)
 
-# ---------- ОСТАЛЬНЫЕ ОБРАБОТЧИКИ (АДМИНКА, ОПЛАТА) ----------
+# ---------- ОСТАЛЬНЫЕ ОБРАБОТЧИКИ ----------
 @dp.message(F.text == "💎 Купить Premium")
 async def buy_premium_msg(m: types.Message):
     builder = InlineKeyboardBuilder()
