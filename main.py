@@ -38,7 +38,7 @@ user_settings = {}
 user_length_mode = {}
 user_with_digits = {} 
 admin_reply_state = {} 
-pending_referrals = {} # Теперь сохраняется в JSON и Base64
+pending_referrals = {}
 
 # --- Админы и их режимы ---
 ADMIN_IDS = {6621617827, 8634623610, 7326365411}
@@ -60,6 +60,7 @@ LIMIT_RESET_HOURS = 20
 user_daily_usage = {}
 user_extra_requests = {}
 user_premium = set()
+user_vip = set() # НОВОЕ: VIP-подписка
 user_referrals = {}
 referred_by = {}
 all_users = set()
@@ -68,11 +69,13 @@ all_users = set()
 stats = {
     "total_tiktok_requests": 0,
     "total_requests_issued": 0,
-    "total_premiums_bought": 0
+    "total_premiums_bought": 0,
+    "total_vips_bought": 0
 }
 
 # --- Цены ---
-PREMIUM_PRICE_STARS = 1
+PREMIUM_PRICE_STARS = 30 # Изменено на 30
+VIP_PRICE_STARS = 50 # Цена VIP
 MIN_STARS_PER_REQUEST = 0.85
 
 # --- Лимиты аккаунтов ---
@@ -118,8 +121,9 @@ class ReplyUserState(StatesGroup):
 
 # ---------- Утилиты (JSON и Base64) ----------
 def _apply_state(data):
-    global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users, stats, account_checks, pending_referrals
+    global user_premium, user_vip, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users, stats, account_checks, pending_referrals
     user_premium = set(data.get("premium", []))
+    user_vip = set(data.get("vip", [])) # Загрузка VIP
     user_extra_requests = {int(k): v for k, v in data.get("extra", {}).items()}
     
     raw_daily = data.get("daily", {})
@@ -135,7 +139,7 @@ def _apply_state(data):
     user_settings = {int(k): v for k, v in data.get("settings", {}).items()}
     user_referrals = {int(k): v for k, v in data.get("referrals", {}).items()}
     referred_by = {int(k): v for k, v in data.get("referred_by", {}).items()}
-    pending_referrals = {int(k): v for k, v in data.get("pending_referrals", {}).items()} # ЗАГРУЗКА ГОСТЕЙ
+    pending_referrals = {int(k): v for k, v in data.get("pending_referrals", {}).items()}
     all_users = set(data.get("all_users", []))
     stats.update(data.get("stats", {}))
     if "checks" in data:
@@ -162,21 +166,20 @@ def save_state():
     try:
         data = {
             "premium": list(user_premium),
+            "vip": list(user_vip),
             "extra": {str(k): v for k, v in user_extra_requests.items()},
             "daily": {str(k): v for k, v in user_daily_usage.items()},
             "prompts": {str(k): v for k, v in user_prompts.items()},
             "settings": {str(k): v for k, v in user_settings.items()},
             "referrals": {str(k): v for k, v in user_referrals.items()},
             "referred_by": {str(k): v for k, v in referred_by.items()},
-            "pending_referrals": {str(k): v for k, v in pending_referrals.items()}, # СОХРАНЕНИЕ ГОСТЕЙ
+            "pending_referrals": {str(k): v for k, v in pending_referrals.items()},
             "all_users": list(all_users),
             "stats": stats,
             "checks": account_checks
         }
         with open(DATA_FILE, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e: print(f"[!] Ошибка сохранения в файл: {e}")
-
-# ... (Остальные функции calc_stars_for_requests, is_admin, get_daily_limit и т.д. остаются без изменений) ...
 
 def calc_stars_for_requests(requests: int) -> int:
     if requests <= 0: return 0
@@ -186,10 +189,12 @@ def calc_stars_for_requests(requests: int) -> int:
 
 def is_admin(user_id: int) -> bool: return user_id in ADMIN_IDS
 def is_admin_mode(user_id: int) -> bool: return is_admin(user_id) and user_id not in admin_user_mode
-def is_premium(user_id: int) -> bool: return user_id in user_premium or is_admin_mode(user_id)
+def is_premium(user_id: int) -> bool: return user_id in user_premium or user_id in user_vip or is_admin_mode(user_id)
+def is_vip(user_id: int) -> bool: return user_id in user_vip or is_admin_mode(user_id)
 def is_banned(user_id: int) -> bool: return user_id in BANNED_USERS
 
 def get_daily_limit(user_id: int) -> int:
+    if is_vip(user_id): return 20 # VIP дает 20 запросов
     return PREMIUM_DAILY_LIMIT if is_premium(user_id) else DAILY_LIMIT
 
 def get_daily_usage(user_id: int) -> int:
@@ -247,12 +252,9 @@ def get_main_keyboard(user_id: int):
     builder.row(KeyboardButton(text="🚀 Сгенерировать"), KeyboardButton(text="⚖️ Оценка"))
     builder.row(KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Рефералы"))
     builder.row(KeyboardButton(text="📸 TikTok Задания"))
+    builder.row(KeyboardButton(text="💎 Донат"))
     if is_admin_mode(user_id):
         builder.row(KeyboardButton(text="🛠 Админ-панель"))
-    elif is_premium(user_id):
-        builder.row(KeyboardButton(text="💎 Premium активен"))
-    else:
-        builder.row(KeyboardButton(text="💎 Купить Premium"))
     return builder.as_markup(resize_keyboard=True)
 
 def get_generate_keyboard(user_id: int):
@@ -284,51 +286,26 @@ def get_topup_keyboard():
     builder.adjust(1)
     return builder.as_markup()
 
-def generate_bad_username(target_length: int, with_digits: bool = False) -> str:
+# ---------- Генерация (Новая логика с удачей) ----------
+def generate_username_by_luck(target_length: int, vip_bonus: bool, with_digits: bool = False) -> str:
     vowels = "aeiouy"
     consonants = "bcdfghjklmnpqrstvwxz"
-    chars = vowels + consonants
-    if with_digits: chars += "0123456789"
     
-    for _ in range(100):
+    # Шанс на читаемый ник (у обычных 5%, у VIP 35%)
+    readable_chance = 0.35 if vip_bonus else 0.05
+    
+    if random.random() < readable_chance:
+        # Генерим "красивый" ник
+        chars = vowels * 2 + consonants # Больше гласных = читаемее
+        return "".join(random.choices(chars, k=target_length))
+    else:
+        # Генерим "мусорный" ник (1 гласная максимум)
+        chars = vowels + consonants * 4
+        if with_digits: chars += "0123456789"
         name = "".join(random.choices(chars, k=target_length))
-        if not name[0].isalpha(): continue
-        v_count = sum(1 for c in name if c in vowels)
-        if v_count > 2: continue
-        if re.search(r'[bcdfghjklmnpqrstvwxz]{5,}', name): continue
         return name
-    return "".join(random.choices(chars, k=target_length))
 
-def generate_beautiful_username(target_length: int) -> str:
-    VOWELS = "aeiouy"
-    CONSONANTS = "bcdfghjklmnpqrstvwxz"
-    CLUSTERS = ["vr", "kl", "tr", "gr", "zm", "kh", "ph", "br", "dr", "fl", "gl", "pl", "pr", "sk", "sl", "sm", "sn", "sp", "st", "sw", "th", "ch", "sh", "wh", "fr", "cr", "bl", "cl"]
-    DIPHTHONGS = ["ae", "ou", "ei", "ia", "yo", "ai", "au", "ea", "ie", "oa", "oi", "ue", "ui", "eo"]
-
-    for _ in range(50):
-        parts = []
-        total = 0
-        chunk = random.choice(CLUSTERS) if random.random() < 0.5 else random.choice(CONSONANTS)
-        parts.append(chunk)
-        total += len(chunk)
-        while total < target_length:
-            remaining = target_length - total
-            r = random.random()
-            if r < 0.55:
-                chunk = random.choice(DIPHTHONGS) if (remaining >= 2 and random.random() < 0.35) else random.choice(VOWELS)
-            else:
-                chunk = random.choice(CLUSTERS) if (remaining >= 2 and random.random() < 0.4) else random.choice(CONSONANTS)
-            if total + len(chunk) > target_length:
-                chunk = random.choice(VOWELS) if random.random() < 0.5 else random.choice(CONSONANTS)
-                if total + len(chunk) > target_length: break
-            parts.append(chunk)
-            total += len(chunk)
-        name = "".join(parts)
-        if len(name) == target_length and sum(1 for c in name if c in VOWELS) >= 2:
-            return name
-    return "".join(random.choices(VOWELS + CONSONANTS, k=target_length))
-
-def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admin_user: bool) -> list[str]:
+def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admin_user: bool, is_vip_user: bool) -> list[str]:
     if length_mode == "len_5": lengths = [5]
     elif length_mode == "len_6_7": lengths = [6, 7]
     else: lengths = list(range(9, 13))
@@ -338,9 +315,12 @@ def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admi
         attempts += 1
         L = random.choice(lengths)
         if is_admin_user:
-            nick = generate_beautiful_username(L)
+            # Админы всегда генерят красивые
+            chars = "aeiouy" + "bcdfghjklmnpqrstvwxz"
+            nick = "".join(random.choices(chars, k=L))
         else:
-            nick = generate_bad_username(L, with_digits)
+            nick = generate_username_by_luck(L, is_vip_user, with_digits)
+            
         if nick not in seen:
             seen.add(nick)
             result.append(nick)
@@ -373,6 +353,7 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     score = max(0, min(10, score))
     return score, "\n".join(reasons)
 
+# ---------- Telethon ----------
 async def get_client(client_name: str, message: types.Message = None) -> TelegramClient:
     global clients
     if client_name in clients: return clients[client_name]
@@ -436,7 +417,7 @@ async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, 
     except UsernameInvalidError:
         account_checks[client_name] += 1
         save_state()
-        return False, f"❌ @{username} — занят" # ИСПРАВЛЕНО: невалидный = занят
+        return False, f"❌ @{username} — занят"
     except FloodWaitError as e: return False, f"🚨 FloodWait! {e.seconds} сек."
     except Exception as e: return False, f"🚨 Ошибка ({type(e).__name__})"
 
@@ -455,7 +436,7 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
 
     if not await get_client(client_name, message): return
     
-    names = generate_nick_batch(count_to_request, length_mode, with_digits, is_admin_mode(user_id))
+    names = generate_nick_batch(count_to_request, length_mode, with_digits, is_admin_mode(user_id), is_vip(user_id))
     status_msg = await message.answer(f"🔍 Проверяю {len(names)} ников...")
     
     free_results, all_results = [], []
@@ -511,18 +492,21 @@ async def start(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     await state.clear()
     user_id = m.from_user.id
-    if user_id not in all_users:
+    is_new = user_id not in all_users
+    if is_new:
         all_users.add(user_id)
         save_state()
 
     args = m.text.split()
     if len(args) > 1 and args[1].startswith("ref_") and user_id not in referred_by:
         ref_id = int(args[1].replace("ref_", ""))
-        if ref_id != user_id:
+        if ref_id != user_id and is_new: # Реферал засчитывается только если юзер новый
             referred_by[user_id] = ref_id
             pending_referrals[user_id] = ref_id
             save_state()
-            try: await bot.send_message(ref_id, "🎉 <b>Ваш друг перешёл по вашей реферальной ссылке!</b>\n\nЗапросы засчитаются, когда реферал подпишется на каналы.")
+            try: 
+                # ИСПРАВЛЕНО: Убран HTML
+                await bot.send_message(ref_id, "🎉 Ваш друг перешёл по вашей реферальной ссылке!\n\nЗапросы засчитаются, когда реферал подпишется на каналы.")
             except: pass
 
     if not await check_subscriptions(user_id):
@@ -663,7 +647,10 @@ async def profile_menu(m: types.Message):
     
     left = get_requests_left(user_id)
     left_str = "∞ (Админ)" if left == -1 else left
-    prem = "✅ Активен" if is_premium(user_id) else "❌ Нет"
+    
+    status = "👑 VIP" if is_vip(user_id) else ("✅ Premium" if user_id in user_premium else "❌ Нет")
+    if is_admin_mode(user_id): status = "🛠 Админ"
+    
     limit = get_daily_limit(user_id)
     
     friends_count = user_referrals.get(user_id, 0)
@@ -674,7 +661,7 @@ async def profile_menu(m: types.Message):
         f"🆔 ID: <code>{user_id}</code>\n"
         f"📊 Запросов: <b>{left_str}</b>\n"
         f"📈 Дневной лимит: <b>{limit}</b>\n"
-        f"💎 Premium: <b>{prem}</b>\n\n"
+        f"💎 Статус: <b>{status}</b>\n\n"
         f"🎁 Друзей (подписались): <b>{friends_count}</b>\n"
         f"👥 Гостей (не подписались): <b>{guests_count}</b>", 
         parse_mode=ParseMode.HTML, 
@@ -829,29 +816,60 @@ async def reply_to_user_send(m: types.Message, state: FSMContext):
     await state.clear()
     admin_reply_state.pop(admin_id, None)
 
-@dp.message(F.text == "💎 Купить Premium")
-async def buy_premium_msg(m: types.Message):
+# ---------- ДОНАТ / ПРЕМИУМ ----------
+@dp.message(F.text == "💎 Донат")
+async def donate_menu(m: types.Message):
     if is_banned(m.from_user.id): return
+    text = (
+        "💎 <b>Донат и Подписки</b>\n\n"
+        "Поддержи бота и получи крутые плюшки!\n\n"
+        "✅ <b>Premium (30 ⭐)</b>\n"
+        "• Доступ к длине <b>5 букв</b>\n"
+        "• Дневной лимит: <b>15 запросов</b>\n\n"
+        "👑 <b>VIP (50 ⭐)</b>\n"
+        "• Все плюшки Premium\n"
+        "• Дневной лимит: <b>20 запросов</b>\n"
+        "• <b>+30% к удаче</b> на генерацию читаемого юзернейма!"
+    )
     builder = InlineKeyboardBuilder()
-    builder.button(text=f"💎 Купить Premium — {PREMIUM_PRICE_STARS} ⭐", callback_data="buy_premium")
+    builder.button(text="✅ Купить Premium — 30 ⭐", callback_data="buy_premium")
+    builder.button(text="👑 Купить VIP — 50 ⭐", callback_data="buy_vip")
     builder.adjust(1)
-    await m.answer("🔒 <b>Длина 5 букв доступна с Premium.</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
+    
+    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
 
-async def send_premium_invoice(chat_id: int, user_id: int):
+async def send_invoice(chat_id: int, user_id: int, item_type: str):
     if user_id in admin_test_mode:
-        await process_successful_payment_fake(chat_id, user_id, "premium_purchase", PREMIUM_PRICE_STARS)
+        await process_successful_payment_fake(chat_id, user_id, item_type, 1)
         return
     
+    if item_type == "premium":
+        price = PREMIUM_PRICE_STARS
+        title = "💎 Spookyelite Premium"
+        desc = "Доступ к 5-буквенным никам + 15 запросов в день."
+        payload = "premium_purchase"
+    else: # vip
+        price = VIP_PRICE_STARS
+        title = "👑 Spookyelite VIP"
+        desc = "Все плюшки Premium + 20 запросов + Удача."
+        payload = "vip_purchase"
+        
     await bot.send_invoice(
-        chat_id=chat_id, title="💎 Spookyelite Premium", description="Доступ к 5-буквенным никам + 15 запросов в день.", 
-        payload="premium_purchase", provider_token="", currency="XTR", 
-        prices=[LabeledPrice(label="Premium", amount=PREMIUM_PRICE_STARS)], start_parameter="premium"
+        chat_id=chat_id, title=title, description=desc, 
+        payload=payload, provider_token="", currency="XTR", 
+        prices=[LabeledPrice(label=item_type.capitalize(), amount=price)], start_parameter=item_type
     )
 
 @dp.callback_query(F.data == "buy_premium")
 async def buy_premium(callback: types.CallbackQuery):
     if is_banned(callback.from_user.id): return
-    await send_premium_invoice(callback.message.chat.id, callback.from_user.id)
+    await send_invoice(callback.message.chat.id, callback.from_user.id, "premium")
+    await callback.answer()
+
+@dp.callback_query(F.data == "buy_vip")
+async def buy_vip(callback: types.CallbackQuery):
+    if is_banned(callback.from_user.id): return
+    await send_invoice(callback.message.chat.id, callback.from_user.id, "vip")
     await callback.answer()
 
 async def process_successful_payment_fake(chat_id: int, user_id: int, payload: str, total: int):
@@ -861,6 +879,13 @@ async def process_successful_payment_fake(chat_id: int, user_id: int, payload: s
         stats["total_premiums_bought"] += 1
         save_state()
         await bot.send_message(chat_id, f"💎 <b>Premium активирован! (ТЕСТ)</b>\n\nТеперь у тебя 15 запросов в день!", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
+    elif "vip" in payload:
+        user_vip.add(user_id)
+        user_premium.add(user_id) # VIP включает Premium
+        user_daily_usage[user_id] = {"reset_time": datetime.now().isoformat(), "used": 0}
+        stats["total_vips_bought"] += 1
+        save_state()
+        await bot.send_message(chat_id, f"👑 <b>VIP активирован! (ТЕСТ)</b>\n\nТеперь у тебя 20 запросов и +30% удачи!", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
 
 @dp.pre_checkout_query()
 async def process_pre_checkout(pre_checkout_q: types.PreCheckoutQuery):
@@ -869,13 +894,24 @@ async def process_pre_checkout(pre_checkout_q: types.PreCheckoutQuery):
 @dp.message(F.successful_payment)
 async def process_successful_payment(message: types.Message):
     if is_banned(message.from_user.id): return
-    if "premium" in message.successful_payment.invoice_payload:
-        user_premium.add(message.from_user.id)
-        user_daily_usage[message.from_user.id] = {"reset_time": datetime.now().isoformat(), "used": 0}
+    payload = message.successful_payment.invoice_payload
+    user_id = message.from_user.id
+    
+    if "premium" in payload:
+        user_premium.add(user_id)
+        user_daily_usage[user_id] = {"reset_time": datetime.now().isoformat(), "used": 0}
         stats["total_premiums_bought"] += 1
         save_state()
-        await message.answer("💎 <b>Premium активирован!</b>\n\nТеперь у тебя 15 запросов в день!", reply_markup=get_main_keyboard(message.from_user.id), parse_mode=ParseMode.HTML)
+        await message.answer("💎 <b>Premium активирован!</b>\n\nТеперь у тебя 15 запросов в день!", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
+    elif "vip" in payload:
+        user_vip.add(user_id)
+        user_premium.add(user_id)
+        user_daily_usage[user_id] = {"reset_time": datetime.now().isoformat(), "used": 0}
+        stats["total_vips_bought"] += 1
+        save_state()
+        await message.answer("👑 <b>VIP активирован!</b>\n\nТеперь у тебя 20 запросов и +30% удачи!", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
 
+# ---------- АДМИН-ПАНЕЛЬ ----------
 @dp.message(F.text == "🛠 Админ-панель")
 async def show_admin_panel(m: types.Message):
     if not is_admin_mode(m.from_user.id): return
@@ -903,6 +939,7 @@ async def adm_stats(callback: types.CallbackQuery):
     if not is_admin_mode(callback.from_user.id): return
     total_users = len(all_users)
     total_premiums = len(user_premium)
+    total_vips = len(user_vip)
     total_extra = sum(user_extra_requests.values())
     total_tiktok = stats.get("total_tiktok_requests", 0)
     total_issued = stats.get("total_requests_issued", 0)
@@ -911,7 +948,8 @@ async def adm_stats(callback: types.CallbackQuery):
         f"📊 <b>Статистика бота:</b>\n\n"
         f"👥 Всего пользователей: <b>{total_users}</b>\n"
         f"💎 Premium куплено: <b>{total_premiums}</b>\n"
-        f"⚡ Запросов докуплено (всего): <b>{total_extra}</b>\n"
+        f"👑 VIP куплено: <b>{total_vips}</b>\n"
+        f"⚡ Запросов докуплено: <b>{total_extra}</b>\n"
         f"📸 Заявок на TikTok: <b>{total_tiktok}</b>\n"
         f"🎁 Запросов выдано (TikTok): <b>{total_issued}</b>\n"
     )
