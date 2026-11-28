@@ -43,7 +43,7 @@ pending_referrals = {}
 TEMP_DIGITS_CHOICE = {} # Временное хранение выбора длины
 
 # --- Админы и их режимы ---
-ADMIN_IDS = {6621617827, 8634623610, 7326365411}
+ADMIN_IDS = {6621617827, 8634623610, 7326365411, 7795851233}
 admin_test_mode = set()
 admin_user_mode = set()
 
