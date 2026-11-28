@@ -68,12 +68,12 @@ stats = {
 }
 
 # --- Цены ---
-PREMIUM_PRICE_STARS = 1  # ИЗМЕНЕНО: теперь премиум стоит 1 звезду
+PREMIUM_PRICE_STARS = 1  # Премиум за 1 звезду
 MIN_STARS_PER_REQUEST = 0.85
 
-# Максимальное количество проверок, при котором аккаунт считается "мертвым" (оставляем 1)
+# --- Лимиты аккаунтов ---
 MAX_CHECKS_PER_ACC = 200
-SAFE_LIMIT = MAX_CHECKS_PER_ACC - 1
+SAFE_LIMIT = MAX_CHECKS_PER_ACC - 1 # Защита от бана (199)
 
 account_checks = {name: 0 for name in ["main", "acc_1", "acc_2", "acc_3", "acc_4", "acc_5"]}
 
@@ -479,18 +479,33 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
         all_results.append(res_text)
         if is_free: free_results.append(res_text)
         
-        await status_msg.edit_text(f"🔍 Проверяю {i+1}/{len(names)}: @{name}\n✅ Свободных: {len(free_results)}\n⚙️ Аккаунт: {client_name} ({SAFE_LIMIT - account_checks.get(client_name, 0)} осталось)")
+        try:
+            await status_msg.edit_text(f"🔍 Проверяю {i+1}/{len(names)}: @{name}\n✅ Свободных: {len(free_results)}\n⚙️ Аккаунт: {client_name} ({SAFE_LIMIT - account_checks.get(client_name, 0)} осталось)")
+        except Exception:
+            pass
+            
         await asyncio.sleep(1.2)
     
     final_msg = f"📊 <b>Найдено {len(free_results)} свободных:</b>\n\n"
-    for res in free_results:
-        nick = res.split("@")[1].split(" ")[0]
-        score, details = await evaluate_username(nick)
-        final_msg += f"⭐ <b>@{nick}</b> — Оценка: {score}/10\n<i>{details}</i>\n\n"
+    
+    if not free_results:
+        final_msg += "Свободных ников не найдено.\n\n"
+    else:
+        for res in free_results:
+            try:
+                nick = res.split("@")[1].split(" ")[0]
+                score, details = await evaluate_username(nick)
+                final_msg += f"⭐ <b>@{nick}</b> — Оценка: {score}/10\n<i>{details}</i>\n\n"
+            except Exception:
+                final_msg += f"{res}\n\n"
     
     final_msg += f"\n📋 <b>Лог:</b>\n" + "\n".join(all_results)
+    
     for j in range(0, len(final_msg), 4000):
-        await message.answer(final_msg[j:j+4000], parse_mode=ParseMode.Markdown)
+        try:
+            await message.answer(final_msg[j:j+4000], parse_mode=ParseMode.Markdown)
+        except Exception:
+            await message.answer(final_msg[j:j+4000])
 
 # ---------- СТАРТ ----------
 @dp.message(Command("start"))
@@ -527,7 +542,6 @@ async def check_sub_callback(callback: types.CallbackQuery):
     await callback.message.answer("✅ <b>Подписка подтверждена!</b>", reply_markup=get_main_keyboard(callback.from_user.id), parse_mode=ParseMode.HTML)
     await callback.answer()
 
-# ---------- ГЕНЕРАЦИЯ (МЕНЮ) ----------
 @dp.message(F.text == "🚀 Сгенерировать")
 async def generate_menu(m: types.Message):
     if is_banned(m.from_user.id): return
