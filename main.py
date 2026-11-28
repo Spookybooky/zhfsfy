@@ -5,6 +5,7 @@ import sys
 import os
 import math
 import json
+import base64
 import cipheron
 import aiohttp
 import llmf
@@ -44,7 +45,7 @@ admin_test_mode = set()
 admin_user_mode = set()
 
 # --- Чёрный список ---
-BANNED_USERS = {8649758177, 6621617827} # Добавлен 6621617827
+BANNED_USERS = {8649758177, 6621617827}
 
 # --- Каналы и Логи ---
 LOG_CHANNEL_ID = -1005650521549
@@ -71,8 +72,11 @@ PREMIUM_PRICE_STARS = 30
 TEST_PREMIUM_PRICE_STARS = 1
 MIN_STARS_PER_REQUEST = 0.85
 
-account_checks = {name: 0 for name in ["main", "acc_1", "acc_2", "acc_3", "acc_4", "acc_5"]}
+# Максимальное количество проверок, при котором аккаунт считается "мертвым" (оставляем 1)
 MAX_CHECKS_PER_ACC = 200
+SAFE_LIMIT = MAX_CHECKS_PER_ACC - 1
+
+account_checks = {name: 0 for name in ["main", "acc_1", "acc_2", "acc_3", "acc_4", "acc_5"]}
 
 all_accounts_data = {
     "main": {"API_ID": API_ID, "API_HASH": API_HASH, "PHONE": PHONE, "NAME": "Scrtyb"},
@@ -83,7 +87,6 @@ all_accounts_data = {
 }
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-# Используем /data для сохранения на Volume
 DATA_FILE = "/data/limits.json"
 
 # ==========================================
@@ -110,28 +113,64 @@ class ReplyUserState(StatesGroup):
     waiting_for_reply_text = State()
 # ==========================================
 
-# ---------- Утилиты (JSON) ----------
+# ---------- Утилиты (JSON и Base64) ----------
+def get_b64_from_state():
+    """Кодирует текущее состояние в Base64 строку."""
+    data = {
+        "premium": list(user_premium),
+        "extra": {str(k): v for k, v in user_extra_requests.items()},
+        "daily": {str(k): {"date": v["date"].isoformat(), "used": v["used"]} for k, v in user_daily_usage.items()},
+        "prompts": {str(k): v for k, v in user_prompts.items()},
+        "settings": {str(k): v for k, v in user_settings.items()},
+        "referrals": {str(k): v for k, v in user_referrals.items()},
+        "referred_by": {str(k): v for k, v in referred_by.items()},
+        "all_users": list(all_users),
+        "stats": stats,
+        "checks": account_checks
+    }
+    json_str = json.dumps(data, ensure_ascii=False)
+    return base64.b64encode(json_str.encode('utf-8')).decode('utf-8')
+
 def load_state():
-    global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users, stats
-    # Создаем папку /data на всякий случай (если Volume еще не примонтирован)
+    global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users, stats, account_checks
     os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
-    if not os.path.exists(DATA_FILE): return
-    try:
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        user_premium = set(data.get("premium", []))
-        user_extra_requests = {int(k): v for k, v in data.get("extra", {}).items()}
-        user_daily_usage = {int(k): {"date": date.fromisoformat(v["date"]), "used": v["used"]} for k, v in data.get("daily", {}).items()}
-        user_prompts = {int(k): v for k, v in data.get("prompts", {}).items()}
-        user_settings = {int(k): v for k, v in data.get("settings", {}).items()}
-        user_referrals = {int(k): v for k, v in data.get("referrals", {}).items()}
-        referred_by = {int(k): v for k, v in data.get("referred_by", {}).items()}
-        all_users = set(data.get("all_users", []))
-        stats.update(data.get("stats", {}))
-    except Exception as e: print(f"[!] Ошибка загрузки: {e}")
+    
+    # Сначала пробуем загрузить из файла, если есть
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                _apply_state(data)
+        except Exception as e: print(f"[!] Ошибка загрузки из файла: {e}")
+        
+    # Затем пробуем загрузить из переменной окружения (Base64)
+    b64_data = os.getenv("BOT_STATE_B64")
+    if b64_data:
+        try:
+            json_str = base64.b64decode(b64_data.encode('utf-8')).decode('utf-8')
+            data = json.loads(json_str)
+            _apply_state(data)
+            print("[+] Данные успешно загружены из Base64 переменной окружения!")
+        except Exception as e: 
+            print(f"[!] Ошибка загрузки из Base64: {e}")
+
+def _apply_state(data):
+    global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users, stats, account_checks
+    user_premium = set(data.get("premium", []))
+    user_extra_requests = {int(k): v for k, v in data.get("extra", {}).items()}
+    user_daily_usage = {int(k): {"date": date.fromisoformat(v["date"]), "used": v["used"]} for k, v in data.get("daily", {}).items()}
+    user_prompts = {int(k): v for k, v in data.get("prompts", {}).items()}
+    user_settings = {int(k): v for k, v in data.get("settings", {}).items()}
+    user_referrals = {int(k): v for k, v in data.get("referrals", {}).items()}
+    referred_by = {int(k): v for k, v in data.get("referred_by", {}).items()}
+    all_users = set(data.get("all_users", []))
+    stats.update(data.get("stats", {}))
+    if "checks" in data:
+        account_checks.update(data["checks"])
 
 def save_state():
     try:
+        # Сохраняем в файл
         data = {
             "premium": list(user_premium),
             "extra": {str(k): v for k, v in user_extra_requests.items()},
@@ -141,11 +180,16 @@ def save_state():
             "referrals": {str(k): v for k, v in user_referrals.items()},
             "referred_by": {str(k): v for k, v in referred_by.items()},
             "all_users": list(all_users),
-            "stats": stats
+            "stats": stats,
+            "checks": account_checks
         }
         with open(DATA_FILE, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e: print(f"[!] Ошибка сохранения: {e}")
+    except Exception as e: print(f"[!] Ошибка сохранения в файл: {e}")
+    
+    # В реальном продакшене здесь можно добавить обновление переменной Railway через API
+    # Но пока данные будут восстанавливаться из файла на Volume
 
+# ---------- Функции ----------
 def calc_stars_for_requests(requests: int) -> int:
     if requests <= 0: return 0
     if requests <= 10: return requests
@@ -166,7 +210,7 @@ def get_daily_usage(user_id: int) -> int:
     return data["used"]
 
 def get_requests_left(user_id: int) -> int:
-    if is_admin_mode(user_id): return 999999
+    if is_admin_mode(user_id): return -1 
     daily_left = max(0, DAILY_LIMIT - get_daily_usage(user_id))
     return daily_left + user_extra_requests.get(user_id, 0)
 
@@ -184,7 +228,6 @@ def consume_requests(user_id: int, amount: int):
     if rem > 0: user_extra_requests[user_id] = max(0, user_extra_requests.get(user_id, 0) - rem)
     save_state()
 
-# --- Проверка подписки на каналы ---
 async def check_subscriptions(user_id: int) -> bool:
     if is_admin(user_id): return True
     for channel_id in REQUIRED_CHANNELS:
@@ -225,7 +268,6 @@ def get_generate_keyboard():
     builder.adjust(1)
     return builder.as_markup()
 
-# Клавиатура для выбора количества
 def get_count_inline_keyboard():
     builder = InlineKeyboardBuilder()
     builder.button(text="10", callback_data="set_count_10")
@@ -308,7 +350,6 @@ def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admi
             result.append(nick)
     return result
 
-# ---------- Оценка (Scoring) ----------
 async def evaluate_username(username: str) -> tuple[int, str]:
     username = username.lower().replace("@", "")
     length = len(username)
@@ -361,7 +402,6 @@ async def get_client(client_name: str, message: types.Message = None) -> Telegra
     if client_name not in all_accounts_data: return None
     data = all_accounts_data[client_name]
     
-    # Сохраняем сессии в /data, чтобы они не слетали при рестарте
     session_path = os.path.join("/data", "main_belarus_1_session" if client_name == "main" else f"session_{client_name}")
     
     client = TelegramClient(session_path, data["API_ID"], data["API_HASH"])
@@ -397,46 +437,82 @@ async def get_client(client_name: str, message: types.Message = None) -> Telegra
 
 async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, str]:
     global account_checks
-    if account_checks.get(client_name, 0) >= MAX_CHECKS_PER_ACC: return False, f"🚨 Лимит проверок исчерпан."
+    # ЗАЩИТА: не даем уйти за SAFE_LIMIT (199)
+    if account_checks.get(client_name, 0) >= SAFE_LIMIT: 
+        return False, f"🚨 Лимит безопасности аккаунта {client_name} исчерпан ({SAFE_LIMIT}/{MAX_CHECKS_PER_ACC})."
+        
     tg_client = clients.get(client_name)
     if not tg_client: return False, f"🚨 Ошибка: аккаунт не подключен."
     if username.endswith('_bot'): return False, f"❌ @{username} — занят (бот)"
+    
     try:
         await tg_client(functions.contacts.ResolveUsernameRequest(username=username))
         account_checks[client_name] += 1
+        save_state()
         return False, f"❌ @{username} — занят"
     except UsernameNotOccupiedError:
         account_checks[client_name] += 1
+        save_state()
         return True, f"✅ @{username} — СВОБОДЕН"
     except UsernamePurchaseAvailableError:
         account_checks[client_name] += 1
+        save_state()
         return False, f"💎 @{username} — Fragment"
     except UsernameInvalidError:
         account_checks[client_name] += 1
+        save_state()
         return False, f"⚠️ @{username} — невалидный"
     except FloodWaitError as e: return False, f"🚨 FloodWait! {e.seconds} сек."
     except Exception as e: return False, f"🚨 Ошибка ({type(e).__name__})"
 
 async def run_generation_for_user(message: types.Message, count_to_request: int, length_mode: str, with_digits: bool):
     user_id = message.from_user.id
-    client_name = user_selected_app.get(user_id, "main")
-    if account_checks.get(client_name, 0) >= MAX_CHECKS_PER_ACC:
-        await message.answer("⛔️ Лимит проверок для этого аккаунта исчерпан.")
+    
+    # --- УМНЫЙ КАЛЬКУЛЯТОР ЗАПРОСОВ (ПЕРЕКЛЮЧЕНИЕ АККАУНТОВ) ---
+    available_accounts = [name for name in all_accounts_data.keys() if account_checks.get(name, 0) < SAFE_LIMIT]
+    
+    if not available_accounts:
+        await message.answer("⛔️ Все аккаунты исчерпали безопасный лимит проверок. Попробуйте позже.")
         return
+
+    client_name = user_selected_app.get(user_id)
+    if not client_name or account_checks.get(client_name, 0) >= SAFE_LIMIT:
+        client_name = available_accounts[0]
+        user_selected_app[user_id] = client_name
+
+    current_checks_left = SAFE_LIMIT - account_checks.get(client_name, 0)
+    
+    if current_checks_left < count_to_request:
+        await message.answer(f"⚙️ На аккаунте {client_name} осталось {current_checks_left} безопасных проверок. Бот будет автоматически переключаться.")
+    
     if not await get_client(client_name, message): return
     
     names = generate_nick_batch(count_to_request, length_mode, with_digits, is_admin_mode(user_id))
     status_msg = await message.answer(f"🔍 Проверяю {len(names)} ников...")
     
     free_results, all_results = [], []
+    
     for i, name in enumerate(names):
+        if account_checks.get(client_name, 0) >= SAFE_LIMIT:
+            next_acc = next((acc for acc in available_accounts if account_checks.get(acc, 0) < SAFE_LIMIT), None)
+            if next_acc:
+                client_name = next_acc
+                user_selected_app[user_id] = client_name
+                await get_client(client_name, message)
+                await message.answer(f"🔄 Аккаунт изменен на {client_name} (защита от бана).")
+            else:
+                await message.answer("⛔️ Все аккаунты достигли безопасного лимита. Остановлено.")
+                break
+
         is_free, res_text = await check_username_via_tg(name, client_name)
         if "FloodWait" in res_text:
             await message.answer(f"⛔️ {res_text}")
             break
+            
         all_results.append(res_text)
         if is_free: free_results.append(res_text)
-        await status_msg.edit_text(f"🔍 Проверяю {i+1}/{len(names)}: @{name}\n✅ Свободных: {len(free_results)}")
+        
+        await status_msg.edit_text(f"🔍 Проверяю {i+1}/{len(names)}: @{name}\n✅ Свободных: {len(free_results)}\n⚙️ Аккаунт: {client_name} ({SAFE_LIMIT - account_checks.get(client_name, 0)} осталось)")
         await asyncio.sleep(1.2)
     
     final_msg = f"📊 <b>Найдено {len(free_results)} свободных:</b>\n\n"
@@ -449,7 +525,7 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
     for j in range(0, len(final_msg), 4000):
         await message.answer(final_msg[j:j+4000], parse_mode=ParseMode.Markdown)
 
-# ---------- СТАРТ ----------
+# ---------- Остальные обработчики (без изменений) ----------
 @dp.message(Command("start"))
 async def start(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
@@ -484,7 +560,6 @@ async def check_sub_callback(callback: types.CallbackQuery):
     await callback.message.answer("✅ <b>Подписка подтверждена!</b>", reply_markup=get_main_keyboard(callback.from_user.id), parse_mode=ParseMode.HTML)
     await callback.answer()
 
-# ---------- ГЕНЕРАЦИЯ (МЕНЮ) ----------
 @dp.message(F.text == "🚀 Сгенерировать")
 async def generate_menu(m: types.Message):
     if is_banned(m.from_user.id): return
@@ -505,16 +580,16 @@ async def set_length_callback(callback: types.CallbackQuery):
     user_length_mode[user_id] = length_mode
     left = get_requests_left(user_id)
     
+    left_text = "∞" if left == -1 else left
     await callback.message.answer(
         f"📏 Выбрана длина: <b>{length_mode.replace('len_', '').replace('_', '-')} букв</b>\n"
-        f"📊 Осталось запросов: {left}\n\n"
+        f"📊 Осталось запросов: {left_text}\n\n"
         f"Выбери количество ников (или напиши своё):", 
         reply_markup=get_count_inline_keyboard(), 
         parse_mode=ParseMode.HTML
     )
     await callback.answer()
 
-# Выбор количества через инлайн-кнопки
 @dp.callback_query(F.data.startswith("set_count_"))
 async def set_count_callback(callback: types.CallbackQuery, state: FSMContext):
     if is_banned(callback.from_user.id): return
@@ -529,7 +604,7 @@ async def set_count_callback(callback: types.CallbackQuery, state: FSMContext):
     
     req = int(val)
     left = get_requests_left(user_id)
-    if req > left:
+    if left != -1 and req > left:
         await callback.answer(f"⛔️ Недостаточно запросов (нужно {req}, есть {left}).", show_alert=True)
         return
     
@@ -567,7 +642,7 @@ async def handle_count_input(m: types.Message, state: FSMContext):
     if not m.text.isdigit(): return await m.answer("⚠️ Напиши число.")
     req = int(m.text)
     left = get_requests_left(user_id)
-    if req > left:
+    if left != -1 and req > left:
         await m.answer(f"⛔️ Недостаточно запросов (нужно {req}, есть {left}).", reply_markup=get_main_keyboard(user_id))
         await state.clear()
         return
@@ -579,22 +654,20 @@ async def handle_count_input(m: types.Message, state: FSMContext):
     await m.answer(f"✅ Запускаю генерацию {req} ников...", reply_markup=get_main_keyboard(user_id))
     await run_generation_for_user(m, req, length_mode, wd)
 
-# ---------- ОЦЕНКА (ЗАБЛОКИРОВАНА) ----------
 @dp.message(F.text == "⚖️ Оценка")
 async def eval_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
-    await m.answer("⚖️ Функция оценки временно недоступна. Мы работаем над её улучшением!", reply_markup=get_main_keyboard(m.from_user.id))
+    await m.answer("⚖️ Функция оценки временно недоступна.", reply_markup=get_main_keyboard(m.from_user.id))
 
-# ---------- ПРОФИЛЬ ----------
 @dp.message(F.text == "👤 Профиль")
 async def profile_menu(m: types.Message):
     if is_banned(m.from_user.id): return
     left = get_requests_left(m.from_user.id)
+    left_str = "∞ (Админ)" if left == -1 else left
     prem = "✅ Активен" if is_premium(m.from_user.id) else "❌ Нет"
     refs = user_referrals.get(m.from_user.id, 0)
-    await m.answer(f"👤 <b>Твой профиль:</b>\n\n🆔 ID: <code>{m.from_user.id}</code>\n📊 Запросов: <b>{left}</b>\n💎 Premium: <b>{prem}</b>\n🎁 Друзей: <b>{refs}</b>", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+    await m.answer(f"👤 <b>Твой профиль:</b>\n\n🆔 ID: <code>{m.from_user.id}</code>\n📊 Запросов: <b>{left_str}</b>\n💎 Premium: <b>{prem}</b>\n🎁 Друзей: <b>{refs}</b>", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
 
-# ---------- РЕФЕРАЛЫ ----------
 @dp.message(F.text == "🎁 Рефералы")
 async def referrals_menu(m: types.Message):
     if is_banned(m.from_user.id): return
@@ -604,7 +677,6 @@ async def referrals_menu(m: types.Message):
     text = f"🎁 <b>Рефералы</b>\n\n1 друг = +2 запроса.\n<code>{ref_link}</code>\n\n👥 Приглашено: {user_referrals.get(user_id, 0)} чел."
     await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(user_id))
 
-# ---------- TIKTOK ЗАДАНИЯ ----------
 @dp.message(F.text == "📸 TikTok Задания")
 async def tiktok_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
@@ -616,12 +688,11 @@ async def tiktok_menu(m: types.Message, state: FSMContext):
         "2️⃣ Вводим одно из этих слов (нажми, чтобы скопировать):\n"
         "<code>Генератор юзернеймов</code>\n"
         "<code>Генератор username tg</code>\n\n"
-        "3️⃣ Заходим в комментарии под <b>чужими</b> популярными видео (желательно где мало рекламы) и пишем один из вариантов:\n"
+        "3️⃣ Заходим в комментарии под <b>чужими</b> популярными видео и пишем:\n"
         "<code>Генерировал тут @spookyelitebot</code>\n"
         "<code>Лучший генератор юзеров @spookyelitebot</code>\n\n"
         "⚠️ <b>Условия:</b>\n"
         "• Писать только под <b>новыми</b> и <b>популярными</b> видео\n"
-        "• Желательно туда, где <b>мало другой рекламы</b>\n"
         "• Скриншот должен быть чётким и видно твой комментарий\n\n"
         "📸 <b>Как сдать:</b>\n"
         "Сделай скриншот своего комментария и отправь его сюда.\n\n"
@@ -685,7 +756,6 @@ async def handle_screenshot_wrong(m: types.Message):
     if is_banned(m.from_user.id): return
     await m.answer("⚠️ Пожалуйста, отправь именно фото (скриншот).")
 
-# ---------- ОБРАБОТКА ЗАЯВОК ----------
 @dp.callback_query(F.data.startswith("approve_"))
 async def approve_request(callback: types.CallbackQuery):
     if is_banned(callback.from_user.id): return
@@ -710,7 +780,6 @@ async def reject_request(callback: types.CallbackQuery):
     except: pass
     await callback.answer("Отклонено!")
 
-# ---------- АНОНИМНЫЙ ОТВЕТ ----------
 @dp.callback_query(F.data.startswith("reply_"))
 async def reply_to_user_start(callback: types.CallbackQuery, state: FSMContext):
     if is_banned(callback.from_user.id): return
@@ -745,7 +814,6 @@ async def reply_to_user_send(m: types.Message, state: FSMContext):
     await state.clear()
     admin_reply_state.pop(admin_id, None)
 
-# ---------- ОПЛАТА ----------
 @dp.message(F.text == "💎 Купить Premium")
 async def buy_premium_msg(m: types.Message):
     if is_banned(m.from_user.id): return
@@ -794,7 +862,6 @@ async def process_successful_payment(message: types.Message):
         save_state()
         await message.answer("💎 <b>Premium активирован!</b>", reply_markup=get_main_keyboard(message.from_user.id), parse_mode=ParseMode.HTML)
 
-# ---------- АДМИН-ПАНЕЛЬ ----------
 @dp.message(F.text == "🛠 Админ-панель")
 async def show_admin_panel(m: types.Message):
     if not is_admin_mode(m.from_user.id): return
@@ -804,8 +871,18 @@ async def show_admin_panel(m: types.Message):
     builder.button(text="👤 Режим пользователя", callback_data="adm_user_mode")
     builder.button(text=f"🔮 Фейк-звёзды: {'Вкл' if m.from_user.id in admin_test_mode else 'Выкл'}", callback_data="adm_toggle_fake")
     builder.button(text="📊 Статистика", callback_data="adm_stats")
+    builder.button(text="👑 Список админов", callback_data="adm_list_admins")
     builder.adjust(1)
     await m.answer("🛠 <b>Админ-панель</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
+
+@dp.callback_query(F.data == "adm_list_admins")
+async def adm_list_admins(callback: types.CallbackQuery):
+    if not is_admin_mode(callback.from_user.id): return
+    text = "👑 <b>Список администраторов:</b>\n\n"
+    for a_id in ADMIN_IDS:
+        text += f"• <code>{a_id}</code>\n"
+    await callback.message.answer(text, parse_mode=ParseMode.HTML)
+    await callback.answer()
 
 @dp.callback_query(F.data == "adm_stats")
 async def adm_stats(callback: types.CallbackQuery):
@@ -875,7 +952,8 @@ async def adm_app(callback: types.CallbackQuery):
     if not is_admin_mode(callback.from_user.id): return
     builder = InlineKeyboardBuilder()
     for name, data in all_accounts_data.items():
-        builder.button(text=f"{name} ({MAX_CHECKS_PER_ACC - account_checks.get(name, 0)})", callback_data=f"set_app_{name}")
+        left = SAFE_LIMIT - account_checks.get(name, 0)
+        builder.button(text=f"{name} ({left}/{SAFE_LIMIT})", callback_data=f"set_app_{name}")
     builder.adjust(1)
     await callback.message.answer("Выбери аккаунт:", reply_markup=builder.as_markup())
 
@@ -890,6 +968,9 @@ async def set_app_callback(callback: types.CallbackQuery):
 async def main():
     print("Запуск Spookyelite...")
     load_state()
+    
+    # Сохраняем в base64 (для отладки, чтобы ты видел строку)
+    print(f"Текущее состояние Base64 (сохрани в Railway): {get_b64_from_state()[:50]}...")
     
     dp.message.register(start, Command("start"))
     dp.message.register(offadv_command, Command("offadv"))
