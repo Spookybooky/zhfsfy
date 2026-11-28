@@ -1,4 +1,4 @@
-import asyncio
+impo asyncio
 import re
 import random
 import sys
