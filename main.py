@@ -9,7 +9,7 @@ import base64
 import cipheron
 import aiohttp
 import llmf
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.enums import ParseMode, ChatMemberStatus
@@ -51,8 +51,11 @@ BANNED_USERS = {8649758177, 6621617827}
 LOG_CHANNEL_ID = -1005650521549
 REQUIRED_CHANNELS = [-1003788328996, -1003790642266, -1006066788883]
 
-# --- Лимиты и Рефералы ---
+# --- Лимиты ---
 DAILY_LIMIT = 10
+PREMIUM_DAILY_LIMIT = 15
+LIMIT_RESET_HOURS = 20
+
 user_daily_usage = {}
 user_extra_requests = {}
 user_premium = set()
@@ -68,12 +71,12 @@ stats = {
 }
 
 # --- Цены ---
-PREMIUM_PRICE_STARS = 1  # Премиум за 1 звезду
+PREMIUM_PRICE_STARS = 1
 MIN_STARS_PER_REQUEST = 0.85
 
 # --- Лимиты аккаунтов ---
 MAX_CHECKS_PER_ACC = 200
-SAFE_LIMIT = MAX_CHECKS_PER_ACC - 1 # Защита от бана (199)
+SAFE_LIMIT = MAX_CHECKS_PER_ACC - 1 
 
 account_checks = {name: 0 for name in ["main", "acc_1", "acc_2", "acc_3", "acc_4", "acc_5"]}
 
@@ -117,7 +120,18 @@ def _apply_state(data):
     global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users, stats, account_checks
     user_premium = set(data.get("premium", []))
     user_extra_requests = {int(k): v for k, v in data.get("extra", {}).items()}
-    user_daily_usage = {int(k): {"date": date.fromisoformat(v["date"]), "used": v["used"]} for k, v in data.get("daily", {}).items()}
+    
+    # Миграция старого формата "date" в новый "reset_time"
+    raw_daily = data.get("daily", {})
+    user_daily_usage = {}
+    for k, v in raw_daily.items():
+        if "reset_time" in v:
+            user_daily_usage[int(k)] = v
+        elif "date" in v:
+            # Конвертируем старую дату в datetime
+            dt = datetime.fromisoformat(v["date"] + "T00:00:00")
+            user_daily_usage[int(k)] = {"reset_time": dt.isoformat(), "used": v["used"]}
+
     user_prompts = {int(k): v for k, v in data.get("prompts", {}).items()}
     user_settings = {int(k): v for k, v in data.get("settings", {}).items()}
     user_referrals = {int(k): v for k, v in data.get("referrals", {}).items()}
@@ -149,7 +163,7 @@ def save_state():
         data = {
             "premium": list(user_premium),
             "extra": {str(k): v for k, v in user_extra_requests.items()},
-            "daily": {str(k): {"date": v["date"].isoformat(), "used": v["used"]} for k, v in user_daily_usage.items()},
+            "daily": {str(k): v for k, v in user_daily_usage.items()},
             "prompts": {str(k): v for k, v in user_prompts.items()},
             "settings": {str(k): v for k, v in user_settings.items()},
             "referrals": {str(k): v for k, v in user_referrals.items()},
@@ -172,31 +186,43 @@ def is_admin_mode(user_id: int) -> bool: return is_admin(user_id) and user_id no
 def is_premium(user_id: int) -> bool: return user_id in user_premium or is_admin_mode(user_id)
 def is_banned(user_id: int) -> bool: return user_id in BANNED_USERS
 
+def get_daily_limit(user_id: int) -> int:
+    return PREMIUM_DAILY_LIMIT if is_premium(user_id) else DAILY_LIMIT
+
 def get_daily_usage(user_id: int) -> int:
-    today = date.today()
+    now = datetime.now()
     data = user_daily_usage.get(user_id)
-    if not data or data["date"] != today:
-        user_daily_usage[user_id] = {"date": today, "used": 0}
+    
+    if not data or (now - datetime.fromisoformat(data["reset_time"])).total_seconds() > LIMIT_RESET_HOURS * 3600:
+        user_daily_usage[user_id] = {"reset_time": now.isoformat(), "used": 0}
+        save_state()
         return 0
     return data["used"]
 
 def get_requests_left(user_id: int) -> int:
     if is_admin_mode(user_id): return -1 
-    daily_left = max(0, DAILY_LIMIT - get_daily_usage(user_id))
+    limit = get_daily_limit(user_id)
+    used = get_daily_usage(user_id)
+    daily_left = max(0, limit - used)
     return daily_left + user_extra_requests.get(user_id, 0)
 
 def consume_requests(user_id: int, amount: int):
     if is_admin_mode(user_id): return
-    today = date.today()
+    now = datetime.now()
     data = user_daily_usage.get(user_id)
-    if not data or data["date"] != today:
-        user_daily_usage[user_id] = {"date": today, "used": 0}
+    
+    if not data or (now - datetime.fromisoformat(data["reset_time"])).total_seconds() > LIMIT_RESET_HOURS * 3600:
+        user_daily_usage[user_id] = {"reset_time": now.isoformat(), "used": 0}
         data = user_daily_usage[user_id]
-    daily_left = max(0, DAILY_LIMIT - data["used"])
+        
+    limit = get_daily_limit(user_id)
+    daily_left = max(0, limit - data["used"])
     from_daily = min(amount, daily_left)
     data["used"] += from_daily
+    
     rem = amount - from_daily
-    if rem > 0: user_extra_requests[user_id] = max(0, user_extra_requests.get(user_id, 0) - rem)
+    if rem > 0: 
+        user_extra_requests[user_id] = max(0, user_extra_requests.get(user_id, 0) - rem)
     save_state()
 
 async def check_subscriptions(user_id: int) -> bool:
@@ -361,7 +387,7 @@ async def evaluate_username(username: str) -> tuple[int, str]:
         reasons.append("✅ Похоже на бренд")
     
     score = max(0, min(10, score))
-    reasons.append(f"\n🔗 [Проверить на Fragment](https://fragment.com/username/{username})")
+    reasons.append(f"\n🔗 <a href='https://fragment.com/username/{username}'>Проверить на Fragment</a>")
     return score, "\n".join(reasons)
 
 # ---------- Telethon ----------
@@ -486,6 +512,7 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
             
         await asyncio.sleep(1.2)
     
+    # ИСПРАВЛЕНИЕ БАГА С <b> И Markdown
     final_msg = f"📊 <b>Найдено {len(free_results)} свободных:</b>\n\n"
     
     if not free_results:
@@ -503,8 +530,10 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
     
     for j in range(0, len(final_msg), 4000):
         try:
-            await message.answer(final_msg[j:j+4000], parse_mode=ParseMode.Markdown)
+            # Используем HTML вместо Markdown
+            await message.answer(final_msg[j:j+4000], parse_mode=ParseMode.HTML)
         except Exception:
+            # Если HTML сломается, отправим без разметки
             await message.answer(final_msg[j:j+4000])
 
 # ---------- СТАРТ ----------
@@ -586,8 +615,19 @@ async def set_count_callback(callback: types.CallbackQuery, state: FSMContext):
     
     req = int(val)
     left = get_requests_left(user_id)
+    
     if left != -1 and req > left:
-        await callback.answer(f"⛔️ Недостаточно запросов (нужно {req}, есть {left}).", show_alert=True)
+        # ИСПРАВЛЕНИЕ: Добавляем кнопку докупки
+        builder = InlineKeyboardBuilder()
+        builder.button(text="⚡ Докупить запросы", callback_data="topup_menu")
+        await callback.message.answer(
+            f"⛔️ <b>Недостаточно запросов.</b>\n\n"
+            f"Ты запросил <b>{req}</b>, а осталось <b>{left}</b>.\n\n"
+            f"У тебя закончился лимит на сегодня. Ты можешь докупить запросы или подождать {LIMIT_RESET_HOURS} часов до обновления.",
+            reply_markup=builder.as_markup(),
+            parse_mode=ParseMode.HTML
+        )
+        await callback.answer()
         return
     
     length_mode = user_length_mode.get(user_id, "len_6_7")
@@ -647,8 +687,19 @@ async def profile_menu(m: types.Message):
     left = get_requests_left(m.from_user.id)
     left_str = "∞ (Админ)" if left == -1 else left
     prem = "✅ Активен" if is_premium(m.from_user.id) else "❌ Нет"
+    limit = get_daily_limit(m.from_user.id)
     refs = user_referrals.get(m.from_user.id, 0)
-    await m.answer(f"👤 <b>Твой профиль:</b>\n\n🆔 ID: <code>{m.from_user.id}</code>\n📊 Запросов: <b>{left_str}</b>\n💎 Premium: <b>{prem}</b>\n🎁 Друзей: <b>{refs}</b>", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+    
+    await m.answer(
+        f"👤 <b>Твой профиль:</b>\n\n"
+        f"🆔 ID: <code>{m.from_user.id}</code>\n"
+        f"📊 Запросов: <b>{left_str}</b>\n"
+        f"📈 Твой дневной лимит: <b>{limit}</b> (обновляется каждые 20ч)\n"
+        f"💎 Premium: <b>{prem}</b>\n"
+        f"🎁 Друзей: <b>{refs}</b>", 
+        parse_mode=ParseMode.HTML, 
+        reply_markup=get_main_keyboard(m.from_user.id)
+    )
 
 @dp.message(F.text == "🎁 Рефералы")
 async def referrals_menu(m: types.Message):
@@ -812,7 +863,7 @@ async def send_premium_invoice(chat_id: int, user_id: int):
     await bot.send_invoice(
         chat_id=chat_id, 
         title="💎 Spookyelite Premium", 
-        description="Доступ к 5-буквенным никам.", 
+        description="Доступ к 5-буквенным никам + 15 запросов в день.", 
         payload="premium_purchase", 
         provider_token="", 
         currency="XTR", 
@@ -829,9 +880,11 @@ async def buy_premium(callback: types.CallbackQuery):
 async def process_successful_payment_fake(chat_id: int, user_id: int, payload: str, total: int):
     if "premium" in payload:
         user_premium.add(user_id)
+        # Сбрасываем дневной лимит при покупке премиума
+        user_daily_usage[user_id] = {"reset_time": datetime.now().isoformat(), "used": 0}
         stats["total_premiums_bought"] += 1
         save_state()
-        await bot.send_message(chat_id, f"💎 <b>Premium активирован! (ТЕСТ)</b>", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
+        await bot.send_message(chat_id, f"💎 <b>Premium активирован! (ТЕСТ)</b>\n\nТеперь у тебя 15 запросов в день!", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
 
 @dp.pre_checkout_query()
 async def process_pre_checkout(pre_checkout_q: types.PreCheckoutQuery):
@@ -842,9 +895,11 @@ async def process_successful_payment(message: types.Message):
     if is_banned(message.from_user.id): return
     if "premium" in message.successful_payment.invoice_payload:
         user_premium.add(message.from_user.id)
+        # Сбрасываем дневной лимит при покупке премиума
+        user_daily_usage[message.from_user.id] = {"reset_time": datetime.now().isoformat(), "used": 0}
         stats["total_premiums_bought"] += 1
         save_state()
-        await message.answer("💎 <b>Premium активирован!</b>", reply_markup=get_main_keyboard(message.from_user.id), parse_mode=ParseMode.HTML)
+        await message.answer("💎 <b>Premium активирован!</b>\n\nТеперь у тебя 15 запросов в день!", reply_markup=get_main_keyboard(message.from_user.id), parse_mode=ParseMode.HTML)
 
 @dp.message(F.text == "🛠 Админ-панель")
 async def show_admin_panel(m: types.Message):
