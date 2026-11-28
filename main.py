@@ -38,6 +38,7 @@ user_settings = {}
 user_length_mode = {}
 user_with_digits = {} 
 admin_reply_state = {} 
+pending_referrals = {} # Для тех кто перешел по ссылке, но еще не подписался
 
 # --- Админы и их режимы ---
 ADMIN_IDS = {6621617827, 8634623610, 7326365411}
@@ -63,7 +64,7 @@ user_referrals = {}
 referred_by = {}
 all_users = set()
 
-# --- Статистика для админки ---
+# --- Статистика ---
 stats = {
     "total_tiktok_requests": 0,
     "total_requests_issued": 0,
@@ -115,20 +116,18 @@ class ReplyUserState(StatesGroup):
     waiting_for_reply_text = State()
 # ==========================================
 
-# ---------- Утилиты (JSON и Base64) ----------
+# ---------- Утилиты (JSON) ----------
 def _apply_state(data):
     global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users, stats, account_checks
     user_premium = set(data.get("premium", []))
     user_extra_requests = {int(k): v for k, v in data.get("extra", {}).items()}
     
-    # Миграция старого формата "date" в новый "reset_time"
     raw_daily = data.get("daily", {})
     user_daily_usage = {}
     for k, v in raw_daily.items():
         if "reset_time" in v:
             user_daily_usage[int(k)] = v
         elif "date" in v:
-            # Конвертируем старую дату в datetime
             dt = datetime.fromisoformat(v["date"] + "T00:00:00")
             user_daily_usage[int(k)] = {"reset_time": dt.isoformat(), "used": v["used"]}
 
@@ -192,7 +191,6 @@ def get_daily_limit(user_id: int) -> int:
 def get_daily_usage(user_id: int) -> int:
     now = datetime.now()
     data = user_daily_usage.get(user_id)
-    
     if not data or (now - datetime.fromisoformat(data["reset_time"])).total_seconds() > LIMIT_RESET_HOURS * 3600:
         user_daily_usage[user_id] = {"reset_time": now.isoformat(), "used": 0}
         save_state()
@@ -210,21 +208,19 @@ def consume_requests(user_id: int, amount: int):
     if is_admin_mode(user_id): return
     now = datetime.now()
     data = user_daily_usage.get(user_id)
-    
     if not data or (now - datetime.fromisoformat(data["reset_time"])).total_seconds() > LIMIT_RESET_HOURS * 3600:
         user_daily_usage[user_id] = {"reset_time": now.isoformat(), "used": 0}
         data = user_daily_usage[user_id]
-        
     limit = get_daily_limit(user_id)
     daily_left = max(0, limit - data["used"])
     from_daily = min(amount, daily_left)
     data["used"] += from_daily
-    
     rem = amount - from_daily
     if rem > 0: 
         user_extra_requests[user_id] = max(0, user_extra_requests.get(user_id, 0) - rem)
     save_state()
 
+# --- Проверка подписки на каналы ---
 async def check_subscriptions(user_id: int) -> bool:
     if is_admin(user_id): return True
     for channel_id in REQUIRED_CHANNELS:
@@ -256,9 +252,11 @@ def get_main_keyboard(user_id: int):
         builder.row(KeyboardButton(text="💎 Купить Premium"))
     return builder.as_markup(resize_keyboard=True)
 
-def get_generate_keyboard():
+def get_generate_keyboard(user_id: int):
     builder = InlineKeyboardBuilder()
-    builder.button(text="5 букв 🔒", callback_data="len_5")
+    # Премиум видит галку, обычные - замок
+    len5_text = "5 букв ✅" if is_premium(user_id) else "5 букв 🔒"
+    builder.button(text=len5_text, callback_data="len_5")
     builder.button(text="6-7 букв 🆓", callback_data="len_6_7")
     builder.button(text="9-12 букв 💎", callback_data="len_9_12")
     builder.button(text="⚙️ Настройки (цифры)", callback_data="gen_settings")
@@ -352,42 +350,26 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     length = len(username)
     vowels = sum(1 for c in username if c in "aeiouy")
     digits = sum(1 for c in username if c.isdigit())
-    score = 10
+    score = 5
     reasons = []
 
-    if length == 5: score += 2
-    elif length in (6, 7): score += 1
-    elif length > 10: score -= 2
-    
-    if vowels == 0:
-        score -= 5
-        reasons.append("❌ Нет гласных")
-    elif vowels == 1:
-        score -= 2
-        reasons.append("⚠️ Только 1 гласная")
-    elif vowels >= 4:
-        score += 1
-        reasons.append("✅ Хорошая гласность")
+    if length == 5: score += 3; reasons.append("✅ Идеальная длина")
+    elif length in (6, 7): score += 2; reasons.append("✅ Хорошая длина")
+    elif length <= 9: score += 1
+    else: score -= 2; reasons.append("⚠️ Слишком длинный")
 
-    if digits > 0:
-        score -= 2
-        reasons.append("⚠️ Содержит цифры")
-    if re.search(r'(.)\1{2,}', username):
-        score -= 2
-        reasons.append("⚠️ Повторяющиеся символы")
-    if re.search(r'[bcdfghjklmnpqrstvwxz]{4,}', username):
-        score -= 2
-        reasons.append("⚠️ Скопления согласных")
-    
-    if username.isalpha():
-        score += 1
-        reasons.append("✅ Только буквы")
-    if re.search(r'(brand|store|shop|market|tech|soft|dev)', username):
-        score += 1
-        reasons.append("✅ Похоже на бренд")
-    
+    if vowels == 0: score -= 4; reasons.append("❌ Нет гласных")
+    elif vowels == 1: score -= 2; reasons.append("⚠️ 1 гласная")
+    elif vowels >= 3: score += 1; reasons.append("✅ Читаемость")
+
+    if digits > 0: score -= 3; reasons.append("❌ Есть цифры")
+    if re.search(r'(.)\1{2,}', username): score -= 2; reasons.append("⚠️ Повторы")
+    if re.search(r'[bcdfghjklmnpqrstvwxz]{4,}', username): score -= 3; reasons.append("❌ Скопление согласных")
+
+    if username.isalpha(): score += 1
+    if re.search(r'(brand|store|shop|market|tech|soft|dev|tg|bot|user|nick)', username): score += 2; reasons.append("✅ Тематика")
+
     score = max(0, min(10, score))
-    reasons.append(f"\n🔗 <a href='https://fragment.com/username/{username}'>Проверить на Fragment</a>")
     return score, "\n".join(reasons)
 
 # ---------- Telethon ----------
@@ -396,7 +378,6 @@ async def get_client(client_name: str, message: types.Message = None) -> Telegra
     if client_name in clients: return clients[client_name]
     if client_name not in all_accounts_data: return None
     data = all_accounts_data[client_name]
-    
     session_path = os.path.join("/data", "main_belarus_1_session" if client_name == "main" else f"session_{client_name}")
     
     client = TelegramClient(session_path, data["API_ID"], data["API_HASH"])
@@ -433,7 +414,7 @@ async def get_client(client_name: str, message: types.Message = None) -> Telegra
 async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, str]:
     global account_checks
     if account_checks.get(client_name, 0) >= SAFE_LIMIT: 
-        return False, f"🚨 Лимит безопасности аккаунта {client_name} исчерпан ({SAFE_LIMIT}/{MAX_CHECKS_PER_ACC})."
+        return False, f"🚨 Лимит безопасности аккаунта {client_name} исчерпан."
         
     tg_client = clients.get(client_name)
     if not tg_client: return False, f"🚨 Ошибка: аккаунт не подключен."
@@ -461,11 +442,10 @@ async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, 
 
 async def run_generation_for_user(message: types.Message, count_to_request: int, length_mode: str, with_digits: bool):
     user_id = message.from_user.id
-    
     available_accounts = [name for name in all_accounts_data.keys() if account_checks.get(name, 0) < SAFE_LIMIT]
     
     if not available_accounts:
-        await message.answer("⛔️ Все аккаунты исчерпали безопасный лимит проверок. Попробуйте позже.")
+        await message.answer("⛔️ Все аккаунты исчерпали безопасный лимит проверок.")
         return
 
     client_name = user_selected_app.get(user_id)
@@ -473,11 +453,6 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
         client_name = available_accounts[0]
         user_selected_app[user_id] = client_name
 
-    current_checks_left = SAFE_LIMIT - account_checks.get(client_name, 0)
-    
-    if current_checks_left < count_to_request:
-        await message.answer(f"⚙️ На аккаунте {client_name} осталось {current_checks_left} безопасных проверок. Бот будет автоматически переключаться.")
-    
     if not await get_client(client_name, message): return
     
     names = generate_nick_batch(count_to_request, length_mode, with_digits, is_admin_mode(user_id))
@@ -492,49 +467,47 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
                 client_name = next_acc
                 user_selected_app[user_id] = client_name
                 await get_client(client_name, message)
-                await message.answer(f"🔄 Аккаунт изменен на {client_name} (защита от бана).")
-            else:
-                await message.answer("⛔️ Все аккаунты достигли безопасного лимита. Остановлено.")
-                break
+            else: break
 
         is_free, res_text = await check_username_via_tg(name, client_name)
-        if "FloodWait" in res_text:
-            await message.answer(f"⛔️ {res_text}")
-            break
+        if "FloodWait" in res_text: break
             
         all_results.append(res_text)
         if is_free: free_results.append(res_text)
         
         try:
-            await status_msg.edit_text(f"🔍 Проверяю {i+1}/{len(names)}: @{name}\n✅ Свободных: {len(free_results)}\n⚙️ Аккаунт: {client_name} ({SAFE_LIMIT - account_checks.get(client_name, 0)} осталось)")
-        except Exception:
-            pass
+            await status_msg.edit_text(f"🔍 Проверяю {i+1}/{len(names)}: @{name}\n✅ Свободных: {len(free_results)}")
+        except Exception: pass
             
         await asyncio.sleep(1.2)
     
-    # ИСПРАВЛЕНИЕ БАГА С <b> И Markdown
-    final_msg = f"📊 <b>Найдено {len(free_results)} свободных:</b>\n\n"
-    
-    if not free_results:
-        final_msg += "Свободных ников не найдено.\n\n"
-    else:
-        for res in free_results:
-            try:
+    # === ВЫВОД РЕЗУЛЬТАТОВ ===
+    if is_admin_mode(user_id):
+        # Для АДМИНОВ: старый формат с логом
+        final_msg = f"📊 <b>Найдено {len(free_results)} свободных:</b>\n\n"
+        if not free_results: final_msg += "Свободных ников не найдено.\n\n"
+        else:
+            for res in free_results:
                 nick = res.split("@")[1].split(" ")[0]
                 score, details = await evaluate_username(nick)
                 final_msg += f"⭐ <b>@{nick}</b> — Оценка: {score}/10\n<i>{details}</i>\n\n"
-            except Exception:
-                final_msg += f"{res}\n\n"
-    
-    final_msg += f"\n📋 <b>Лог:</b>\n" + "\n".join(all_results)
-    
-    for j in range(0, len(final_msg), 4000):
-        try:
-            # Используем HTML вместо Markdown
+        final_msg += f"\n📋 <b>Лог:</b>\n" + "\n".join(all_results)
+        for j in range(0, len(final_msg), 4000):
+            try: await message.answer(final_msg[j:j+4000], parse_mode=ParseMode.HTML)
+            except: await message.answer(final_msg[j:j+4000])
+    else:
+        # Для ЮЗЕРОВ: простой формат с ценностью
+        final_msg = "🎲 <b>Результаты генерации:</b>\n\n"
+        if not free_results:
+            final_msg += "К сожалению, свободных ников не найдено. Попробуй еще раз!"
+        else:
+            for res in free_results:
+                nick = res.split("@")[1].split(" ")[0]
+                score, _ = await evaluate_username(nick)
+                final_msg += f"👤 <b>@{nick}</b>\n📈 Ценность: <b>{score}/10</b>\n\n"
+        
+        for j in range(0, len(final_msg), 4000):
             await message.answer(final_msg[j:j+4000], parse_mode=ParseMode.HTML)
-        except Exception:
-            # Если HTML сломается, отправим без разметки
-            await message.answer(final_msg[j:j+4000])
 
 # ---------- СТАРТ ----------
 @dp.message(Command("start"))
@@ -551,8 +524,9 @@ async def start(m: types.Message, state: FSMContext):
         ref_id = int(args[1].replace("ref_", ""))
         if ref_id != user_id:
             referred_by[user_id] = ref_id
+            pending_referrals[user_id] = ref_id
             save_state()
-            try: await bot.send_message(ref_id, "🎉 По твоей ссылке зашёл новый пользователь!")
+            try: await bot.send_message(ref_id, "🎉 <b>Ваш друг перешёл по вашей реферальной ссылке!</b>\n\nЗапросы засчитаются, когда реферал подпишется на каналы.")
             except: pass
 
     if not await check_subscriptions(user_id):
@@ -564,17 +538,30 @@ async def start(m: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "check_sub")
 async def check_sub_callback(callback: types.CallbackQuery):
     if is_banned(callback.from_user.id): return
-    if not await check_subscriptions(callback.from_user.id):
+    user_id = callback.from_user.id
+    if not await check_subscriptions(user_id):
         await callback.answer("❌ Ты подписался не на все каналы!", show_alert=True)
         return
+    
+    # Начисление реферальных бонусов
+    if user_id in pending_referrals:
+        ref_id = pending_referrals[user_id]
+        user_extra_requests[ref_id] = user_extra_requests.get(ref_id, 0) + 2
+        user_referrals[ref_id] = user_referrals.get(ref_id, 0) + 1
+        save_state()
+        try: await bot.send_message(ref_id, "🎉 <b>Твой друг подписался на каналы!</b>\n\nТебе начислено <b>+2 запроса</b>.")
+        except: pass
+        del pending_referrals[user_id]
+
     await callback.message.delete()
-    await callback.message.answer("✅ <b>Подписка подтверждена!</b>", reply_markup=get_main_keyboard(callback.from_user.id), parse_mode=ParseMode.HTML)
+    await callback.message.answer("✅ <b>Подписка подтверждена!</b>", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
     await callback.answer()
 
+# ---------- ГЕНЕРАЦИЯ (МЕНЮ) ----------
 @dp.message(F.text == "🚀 Сгенерировать")
 async def generate_menu(m: types.Message):
     if is_banned(m.from_user.id): return
-    await m.answer("Выбери длину ников для генерации:", reply_markup=get_generate_keyboard())
+    await m.answer("Выбери длину ников для генерации:", reply_markup=get_generate_keyboard(m.from_user.id))
 
 @dp.callback_query(F.data.startswith("len_"))
 async def set_length_callback(callback: types.CallbackQuery):
@@ -590,8 +577,8 @@ async def set_length_callback(callback: types.CallbackQuery):
     
     user_length_mode[user_id] = length_mode
     left = get_requests_left(user_id)
-    
     left_text = "∞" if left == -1 else left
+    
     await callback.message.answer(
         f"📏 Выбрана длина: <b>{length_mode.replace('len_', '').replace('_', '-')} букв</b>\n"
         f"📊 Осталось запросов: {left_text}\n\n"
@@ -615,24 +602,18 @@ async def set_count_callback(callback: types.CallbackQuery, state: FSMContext):
     
     req = int(val)
     left = get_requests_left(user_id)
-    
     if left != -1 and req > left:
-        # ИСПРАВЛЕНИЕ: Добавляем кнопку докупки
         builder = InlineKeyboardBuilder()
         builder.button(text="⚡ Докупить запросы", callback_data="topup_menu")
         await callback.message.answer(
-            f"⛔️ <b>Недостаточно запросов.</b>\n\n"
-            f"Ты запросил <b>{req}</b>, а осталось <b>{left}</b>.\n\n"
-            f"У тебя закончился лимит на сегодня. Ты можешь докупить запросы или подождать {LIMIT_RESET_HOURS} часов до обновления.",
-            reply_markup=builder.as_markup(),
-            parse_mode=ParseMode.HTML
+            f"⛔️ <b>Недостаточно запросов.</b>\n\nТы запросил <b>{req}</b>, а осталось <b>{left}</b>.",
+            reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML
         )
         await callback.answer()
         return
     
     length_mode = user_length_mode.get(user_id, "len_6_7")
     wd = user_with_digits.get(user_id, False)
-    
     consume_requests(user_id, req)
     await callback.message.edit_text(f"✅ Запускаю генерацию {req} ников...")
     await run_generation_for_user(callback.message, req, length_mode, wd)
@@ -665,7 +646,7 @@ async def handle_count_input(m: types.Message, state: FSMContext):
     req = int(m.text)
     left = get_requests_left(user_id)
     if left != -1 and req > left:
-        await m.answer(f"⛔️ Недостаточно запросов (нужно {req}, есть {left}).", reply_markup=get_main_keyboard(user_id))
+        await m.answer(f"⛔️ Недостаточно запросов.", reply_markup=get_main_keyboard(user_id))
         await state.clear()
         return
     
@@ -694,7 +675,7 @@ async def profile_menu(m: types.Message):
         f"👤 <b>Твой профиль:</b>\n\n"
         f"🆔 ID: <code>{m.from_user.id}</code>\n"
         f"📊 Запросов: <b>{left_str}</b>\n"
-        f"📈 Твой дневной лимит: <b>{limit}</b> (обновляется каждые 20ч)\n"
+        f"📈 Дневной лимит: <b>{limit}</b>\n"
         f"💎 Premium: <b>{prem}</b>\n"
         f"🎁 Друзей: <b>{refs}</b>", 
         parse_mode=ParseMode.HTML, 
@@ -724,16 +705,29 @@ async def tiktok_menu(m: types.Message, state: FSMContext):
         "3️⃣ Заходим в комментарии под <b>чужими</b> популярными видео и пишем:\n"
         "<code>Генерировал тут @spookyelitebot</code>\n"
         "<code>Лучший генератор юзеров @spookyelitebot</code>\n\n"
+        "💰 <b>Расценка:</b>\n"
+        "<b>1 комментарий = 1 запрос</b>\n"
+        "<b>10 комментариев = 10 запросов</b>\n\n"
         "⚠️ <b>Условия:</b>\n"
         "• Писать только под <b>новыми</b> и <b>популярными</b> видео\n"
         "• Скриншот должен быть чётким и видно твой комментарий\n\n"
         "📸 <b>Как сдать:</b>\n"
-        "Сделай скриншот своего комментария и отправь его сюда.\n\n"
+        "Сделай скриншоты своих комментариев и отправь их сюда.\n\n"
         "⏳ <b>Проверка:</b> от 1 часа до 24 часов."
     )
-    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=types.ReplyKeyboardRemove())
-    await m.answer("Отправь скриншот (можно несколько):")
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🔙 Назад в меню", callback_data="cancel_screenshot")
+    builder.adjust(1)
+    
+    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
     await state.set_state(ScreenshotState.waiting_for_screenshot)
+
+@dp.callback_query(F.data == "cancel_screenshot")
+async def cancel_screenshot(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.delete()
+    await callback.message.answer("Действие отменено. Возврат в меню.", reply_markup=get_main_keyboard(callback.from_user.id))
+    await callback.answer()
 
 @dp.message(ScreenshotState.waiting_for_screenshot, F.photo | F.document)
 async def handle_screenshot(m: types.Message, state: FSMContext):
@@ -752,13 +746,10 @@ async def handle_screenshot(m: types.Message, state: FSMContext):
     try:
         await bot.send_message(
             LOG_CHANNEL_ID,
-            f"📥 <b>Новая заявка на запросы!</b>\n\n"
-            f"👤 От: {user_link} (ID: <code>{user_id}</code>)",
-            reply_markup=builder.as_markup(),
-            parse_mode=ParseMode.HTML
+            f"📥 <b>Новая заявка на запросы!</b>\n\n👤 От: {user_link} (ID: <code>{user_id}</code>)",
+            reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML
         )
-    except Exception as e:
-        print(f"Ошибка отправки в канал: {e}")
+    except Exception as e: print(f"Ошибка отправки: {e}")
 
     builder_ls = InlineKeyboardBuilder()
     builder_ls.button(text="✉️ Написать юзеру", callback_data=f"reply_{user_id}")
@@ -767,27 +758,19 @@ async def handle_screenshot(m: types.Message, state: FSMContext):
         try:
             await bot.send_message(
                 admin_id,
-                f"📥 <b>Заявка от</b> {user_link} (ID: <code>{user_id}</code>)\n"
-                f"Проверь скриншот ниже и нажми «Написать юзеру», если нужно связаться:",
-                reply_markup=builder_ls.as_markup(),
-                parse_mode=ParseMode.HTML
+                f"📥 <b>Заявка от</b> {user_link} (ID: <code>{user_id}</code>)\nНажми «Написать юзеру» для связи:",
+                reply_markup=builder_ls.as_markup(), parse_mode=ParseMode.HTML
             )
             await m.copy_to(admin_id)
-        except Exception as e:
-            print(f"Ошибка отправки админу {admin_id}: {e}")
+        except: pass
 
     await state.clear()
-    await m.answer(
-        "✅ <b>Скриншот получен!</b>\n\n"
-        "Он отправлен на проверку модератору. Обычно это занимает от 1 до 24 часов.\n"
-        "Ожидай начисления запросов!",
-        reply_markup=get_main_keyboard(user_id)
-    )
+    await m.answer("✅ <b>Скриншот получен!</b>\n\nОн отправлен на проверку модератору.", reply_markup=get_main_keyboard(user_id))
 
 @dp.message(ScreenshotState.waiting_for_screenshot)
 async def handle_screenshot_wrong(m: types.Message):
     if is_banned(m.from_user.id): return
-    await m.answer("⚠️ Пожалуйста, отправь именно фото (скриншот).")
+    await m.answer("⚠️ Пожалуйста, отправь именно фото (скриншот) или нажми «Назад».")
 
 @dp.callback_query(F.data.startswith("approve_"))
 async def approve_request(callback: types.CallbackQuery):
@@ -797,9 +780,10 @@ async def approve_request(callback: types.CallbackQuery):
     stats["total_requests_issued"] += 5
     save_state()
     
+    # ИСПРАВЛЕН БАГ С </b>
     await callback.message.edit_text(f"✅ <b>Заявка одобрена!</b>\nЮзеру <code>{user_id}</code> начислено +5 запросов.", parse_mode=ParseMode.HTML)
     try:
-        await bot.send_message(user_id, "🎉 <b>Заявка одобрена!</b>\n\nТвой скриншот проверен, тебе начислено <b>+5 запросов</b>.", parse_mode=ParseMode.HTML)
+        await bot.send_message(user_id, "🎉 <b>Заявка одобрена!</b>\n\nТебе начислено <b>+5 запросов</b>.", parse_mode=ParseMode.HTML)
     except: pass
     await callback.answer("Одобрено!")
 
@@ -809,7 +793,7 @@ async def reject_request(callback: types.CallbackQuery):
     user_id = int(callback.data.split("_")[1])
     await callback.message.edit_text(f"❌ <b>Заявка отклонена.</b>\nПользователь <code>{user_id}</code> не получит запросы.", parse_mode=ParseMode.HTML)
     try:
-        await bot.send_message(user_id, "❌ <b>Заявка отклонена.</b>\n\nВозможно, скриншот не соответствует условиям. Попробуй ещё раз!", parse_mode=ParseMode.HTML)
+        await bot.send_message(user_id, "❌ <b>Заявка отклонена.</b>", parse_mode=ParseMode.HTML)
     except: pass
     await callback.answer("Отклонено!")
 
@@ -829,7 +813,7 @@ async def reply_to_user_send(m: types.Message, state: FSMContext):
     user_id = admin_reply_state.get(admin_id)
     
     if not user_id:
-        await m.answer("⚠️ Ошибка: не найден ID пользователя для ответа.")
+        await m.answer("⚠️ Ошибка: не найден ID пользователя.")
         await state.clear()
         return
         
@@ -840,7 +824,7 @@ async def reply_to_user_send(m: types.Message, state: FSMContext):
 
     try:
         await bot.send_message(user_id, f"✉️ <b>Сообщение от модератора:</b>\n\n{m.text}", parse_mode=ParseMode.HTML)
-        await m.answer("✅ Сообщение успешно отправлено пользователю анонимно.", reply_markup=get_main_keyboard(admin_id))
+        await m.answer("✅ Отправлено анонимно.", reply_markup=get_main_keyboard(admin_id))
     except Exception as e:
         await m.answer(f"❌ Не удалось отправить: {e}")
         
@@ -861,14 +845,9 @@ async def send_premium_invoice(chat_id: int, user_id: int):
         return
     
     await bot.send_invoice(
-        chat_id=chat_id, 
-        title="💎 Spookyelite Premium", 
-        description="Доступ к 5-буквенным никам + 15 запросов в день.", 
-        payload="premium_purchase", 
-        provider_token="", 
-        currency="XTR", 
-        prices=[LabeledPrice(label="Premium", amount=PREMIUM_PRICE_STARS)], 
-        start_parameter="premium"
+        chat_id=chat_id, title="💎 Spookyelite Premium", description="Доступ к 5-буквенным никам + 15 запросов в день.", 
+        payload="premium_purchase", provider_token="", currency="XTR", 
+        prices=[LabeledPrice(label="Premium", amount=PREMIUM_PRICE_STARS)], start_parameter="premium"
     )
 
 @dp.callback_query(F.data == "buy_premium")
@@ -880,7 +859,6 @@ async def buy_premium(callback: types.CallbackQuery):
 async def process_successful_payment_fake(chat_id: int, user_id: int, payload: str, total: int):
     if "premium" in payload:
         user_premium.add(user_id)
-        # Сбрасываем дневной лимит при покупке премиума
         user_daily_usage[user_id] = {"reset_time": datetime.now().isoformat(), "used": 0}
         stats["total_premiums_bought"] += 1
         save_state()
@@ -895,7 +873,6 @@ async def process_successful_payment(message: types.Message):
     if is_banned(message.from_user.id): return
     if "premium" in message.successful_payment.invoice_payload:
         user_premium.add(message.from_user.id)
-        # Сбрасываем дневной лимит при покупке премиума
         user_daily_usage[message.from_user.id] = {"reset_time": datetime.now().isoformat(), "used": 0}
         stats["total_premiums_bought"] += 1
         save_state()
@@ -926,7 +903,6 @@ async def adm_list_admins(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "adm_stats")
 async def adm_stats(callback: types.CallbackQuery):
     if not is_admin_mode(callback.from_user.id): return
-    
     total_users = len(all_users)
     total_premiums = len(user_premium)
     total_extra = sum(user_extra_requests.values())
