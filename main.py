@@ -68,8 +68,7 @@ stats = {
 }
 
 # --- Цены ---
-PREMIUM_PRICE_STARS = 30
-TEST_PREMIUM_PRICE_STARS = 1
+PREMIUM_PRICE_STARS = 1  # ИЗМЕНЕНО: теперь премиум стоит 1 звезду
 MIN_STARS_PER_REQUEST = 0.85
 
 # Максимальное количество проверок, при котором аккаунт считается "мертвым" (оставляем 1)
@@ -114,46 +113,6 @@ class ReplyUserState(StatesGroup):
 # ==========================================
 
 # ---------- Утилиты (JSON и Base64) ----------
-def get_b64_from_state():
-    """Кодирует текущее состояние в Base64 строку."""
-    data = {
-        "premium": list(user_premium),
-        "extra": {str(k): v for k, v in user_extra_requests.items()},
-        "daily": {str(k): {"date": v["date"].isoformat(), "used": v["used"]} for k, v in user_daily_usage.items()},
-        "prompts": {str(k): v for k, v in user_prompts.items()},
-        "settings": {str(k): v for k, v in user_settings.items()},
-        "referrals": {str(k): v for k, v in user_referrals.items()},
-        "referred_by": {str(k): v for k, v in referred_by.items()},
-        "all_users": list(all_users),
-        "stats": stats,
-        "checks": account_checks
-    }
-    json_str = json.dumps(data, ensure_ascii=False)
-    return base64.b64encode(json_str.encode('utf-8')).decode('utf-8')
-
-def load_state():
-    global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users, stats, account_checks
-    os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
-    
-    # Сначала пробуем загрузить из файла, если есть
-    if os.path.exists(DATA_FILE):
-        try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                _apply_state(data)
-        except Exception as e: print(f"[!] Ошибка загрузки из файла: {e}")
-        
-    # Затем пробуем загрузить из переменной окружения (Base64)
-    b64_data = os.getenv("BOT_STATE_B64")
-    if b64_data:
-        try:
-            json_str = base64.b64decode(b64_data.encode('utf-8')).decode('utf-8')
-            data = json.loads(json_str)
-            _apply_state(data)
-            print("[+] Данные успешно загружены из Base64 переменной окружения!")
-        except Exception as e: 
-            print(f"[!] Ошибка загрузки из Base64: {e}")
-
 def _apply_state(data):
     global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users, stats, account_checks
     user_premium = set(data.get("premium", []))
@@ -168,9 +127,25 @@ def _apply_state(data):
     if "checks" in data:
         account_checks.update(data["checks"])
 
+def load_state():
+    os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                _apply_state(json.load(f))
+        except Exception as e: print(f"[!] Ошибка загрузки из файла: {e}")
+        
+    b64_data = os.getenv("BOT_STATE_B64")
+    if b64_data:
+        try:
+            json_str = base64.b64decode(b64_data.encode('utf-8')).decode('utf-8')
+            _apply_state(json.loads(json_str))
+            print("[+] Данные успешно загружены из Base64!")
+        except Exception as e: 
+            print(f"[!] Ошибка загрузки из Base64: {e}")
+
 def save_state():
     try:
-        # Сохраняем в файл
         data = {
             "premium": list(user_premium),
             "extra": {str(k): v for k, v in user_extra_requests.items()},
@@ -185,11 +160,7 @@ def save_state():
         }
         with open(DATA_FILE, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e: print(f"[!] Ошибка сохранения в файл: {e}")
-    
-    # В реальном продакшене здесь можно добавить обновление переменной Railway через API
-    # Но пока данные будут восстанавливаться из файла на Volume
 
-# ---------- Функции ----------
 def calc_stars_for_requests(requests: int) -> int:
     if requests <= 0: return 0
     if requests <= 10: return requests
@@ -364,7 +335,7 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     
     if vowels == 0:
         score -= 5
-        reasons.append("❌ Нет гласных (невозможно прочитать)")
+        reasons.append("❌ Нет гласных")
     elif vowels == 1:
         score -= 2
         reasons.append("⚠️ Только 1 гласная")
@@ -380,7 +351,7 @@ async def evaluate_username(username: str) -> tuple[int, str]:
         reasons.append("⚠️ Повторяющиеся символы")
     if re.search(r'[bcdfghjklmnpqrstvwxz]{4,}', username):
         score -= 2
-        reasons.append("⚠️ Сложночитаемые скопления согласных")
+        reasons.append("⚠️ Скопления согласных")
     
     if username.isalpha():
         score += 1
@@ -390,9 +361,7 @@ async def evaluate_username(username: str) -> tuple[int, str]:
         reasons.append("✅ Похоже на бренд")
     
     score = max(0, min(10, score))
-    fragment_link = f"https://fragment.com/username/{username}"
-    reasons.append(f"\n🔗 [Проверить на Fragment]({fragment_link})")
-    
+    reasons.append(f"\n🔗 [Проверить на Fragment](https://fragment.com/username/{username})")
     return score, "\n".join(reasons)
 
 # ---------- Telethon ----------
@@ -437,7 +406,6 @@ async def get_client(client_name: str, message: types.Message = None) -> Telegra
 
 async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, str]:
     global account_checks
-    # ЗАЩИТА: не даем уйти за SAFE_LIMIT (199)
     if account_checks.get(client_name, 0) >= SAFE_LIMIT: 
         return False, f"🚨 Лимит безопасности аккаунта {client_name} исчерпан ({SAFE_LIMIT}/{MAX_CHECKS_PER_ACC})."
         
@@ -468,7 +436,6 @@ async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, 
 async def run_generation_for_user(message: types.Message, count_to_request: int, length_mode: str, with_digits: bool):
     user_id = message.from_user.id
     
-    # --- УМНЫЙ КАЛЬКУЛЯТОР ЗАПРОСОВ (ПЕРЕКЛЮЧЕНИЕ АККАУНТОВ) ---
     available_accounts = [name for name in all_accounts_data.keys() if account_checks.get(name, 0) < SAFE_LIMIT]
     
     if not available_accounts:
@@ -525,7 +492,7 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
     for j in range(0, len(final_msg), 4000):
         await message.answer(final_msg[j:j+4000], parse_mode=ParseMode.Markdown)
 
-# ---------- Остальные обработчики (без изменений) ----------
+# ---------- СТАРТ ----------
 @dp.message(Command("start"))
 async def start(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
@@ -560,6 +527,7 @@ async def check_sub_callback(callback: types.CallbackQuery):
     await callback.message.answer("✅ <b>Подписка подтверждена!</b>", reply_markup=get_main_keyboard(callback.from_user.id), parse_mode=ParseMode.HTML)
     await callback.answer()
 
+# ---------- ГЕНЕРАЦИЯ (МЕНЮ) ----------
 @dp.message(F.text == "🚀 Сгенерировать")
 async def generate_menu(m: types.Message):
     if is_banned(m.from_user.id): return
@@ -571,7 +539,7 @@ async def set_length_callback(callback: types.CallbackQuery):
     length_mode = callback.data
     user_id = callback.from_user.id
     if length_mode == "len_5" and not is_premium(user_id):
-        await callback.answer("🔒 Нужен Premium (30⭐) для 5 букв!", show_alert=True)
+        await callback.answer("🔒 Нужен Premium для 5 букв!", show_alert=True)
         return
     if length_mode == "len_9_12" and not is_admin(user_id):
         await callback.answer("💎 Доступно только админам.", show_alert=True)
@@ -819,27 +787,29 @@ async def buy_premium_msg(m: types.Message):
     if is_banned(m.from_user.id): return
     builder = InlineKeyboardBuilder()
     builder.button(text=f"💎 Купить Premium — {PREMIUM_PRICE_STARS} ⭐", callback_data="buy_premium")
-    if is_admin_mode(m.from_user.id): builder.button(text=f"🧪 Тест Premium — 1 ⭐", callback_data="buy_test_premium")
     builder.adjust(1)
     await m.answer("🔒 <b>Длина 5 букв доступна с Premium.</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
 
-async def send_premium_invoice(chat_id: int, user_id: int, is_test: bool = False):
+async def send_premium_invoice(chat_id: int, user_id: int):
     if user_id in admin_test_mode:
         await process_successful_payment_fake(chat_id, user_id, "premium_purchase", PREMIUM_PRICE_STARS)
         return
-    price = TEST_PREMIUM_PRICE_STARS if is_test else PREMIUM_PRICE_STARS
-    await bot.send_invoice(chat_id=chat_id, title="💎 Spookyelite Premium", description="Доступ к 5-буквенным никам.", payload="test_premium_purchase" if is_test else "premium_purchase", provider_token="", currency="XTR", prices=[LabeledPrice(label="Premium", amount=price)], start_parameter="premium")
+    
+    await bot.send_invoice(
+        chat_id=chat_id, 
+        title="💎 Spookyelite Premium", 
+        description="Доступ к 5-буквенным никам.", 
+        payload="premium_purchase", 
+        provider_token="", 
+        currency="XTR", 
+        prices=[LabeledPrice(label="Premium", amount=PREMIUM_PRICE_STARS)], 
+        start_parameter="premium"
+    )
 
 @dp.callback_query(F.data == "buy_premium")
 async def buy_premium(callback: types.CallbackQuery):
     if is_banned(callback.from_user.id): return
-    await send_premium_invoice(callback.message.chat.id, callback.from_user.id, is_test=False)
-    await callback.answer()
-
-@dp.callback_query(F.data == "buy_test_premium")
-async def buy_test_premium(callback: types.CallbackQuery):
-    if is_banned(callback.from_user.id): return
-    await send_premium_invoice(callback.message.chat.id, callback.from_user.id, is_test=True)
+    await send_premium_invoice(callback.message.chat.id, callback.from_user.id)
     await callback.answer()
 
 async def process_successful_payment_fake(chat_id: int, user_id: int, payload: str, total: int):
@@ -968,9 +938,6 @@ async def set_app_callback(callback: types.CallbackQuery):
 async def main():
     print("Запуск Spookyelite...")
     load_state()
-    
-    # Сохраняем в base64 (для отладки, чтобы ты видел строку)
-    print(f"Текущее состояние Base64 (сохрани в Railway): {get_b64_from_state()[:50]}...")
     
     dp.message.register(start, Command("start"))
     dp.message.register(offadv_command, Command("offadv"))
