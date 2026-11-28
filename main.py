@@ -43,6 +43,9 @@ ADMIN_IDS = {6621617827, 8634623610, 7326365411}
 admin_test_mode = set()
 admin_user_mode = set()
 
+# --- Чёрный список ---
+BANNED_USERS = {8649758177}
+
 # --- Каналы и Логи ---
 LOG_CHANNEL_ID = -1005650521549
 REQUIRED_CHANNELS = [-1003788328996, -1003790642266, -1006066788883]
@@ -55,6 +58,13 @@ user_premium = set()
 user_referrals = {}
 referred_by = {}
 all_users = set()
+
+# --- Статистика для админки ---
+stats = {
+    "total_tiktok_requests": 0,
+    "total_requests_issued": 0,
+    "total_premiums_bought": 0
+}
 
 # --- Цены ---
 PREMIUM_PRICE_STARS = 30
@@ -101,7 +111,7 @@ class ReplyUserState(StatesGroup):
 
 # ---------- Утилиты (JSON) ----------
 def load_state():
-    global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users
+    global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users, stats
     if not os.path.exists(DATA_FILE): return
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
@@ -114,6 +124,7 @@ def load_state():
         user_referrals = {int(k): v for k, v in data.get("referrals", {}).items()}
         referred_by = {int(k): v for k, v in data.get("referred_by", {}).items()}
         all_users = set(data.get("all_users", []))
+        stats.update(data.get("stats", {}))
     except Exception as e: print(f"[!] Ошибка загрузки: {e}")
 
 def save_state():
@@ -127,6 +138,7 @@ def save_state():
             "referrals": {str(k): v for k, v in user_referrals.items()},
             "referred_by": {str(k): v for k, v in referred_by.items()},
             "all_users": list(all_users),
+            "stats": stats
         }
         with open(DATA_FILE, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e: print(f"[!] Ошибка сохранения: {e}")
@@ -140,6 +152,7 @@ def calc_stars_for_requests(requests: int) -> int:
 def is_admin(user_id: int) -> bool: return user_id in ADMIN_IDS
 def is_admin_mode(user_id: int) -> bool: return is_admin(user_id) and user_id not in admin_user_mode
 def is_premium(user_id: int) -> bool: return user_id in user_premium or is_admin_mode(user_id)
+def is_banned(user_id: int) -> bool: return user_id in BANNED_USERS
 
 def get_daily_usage(user_id: int) -> int:
     today = date.today()
@@ -209,6 +222,17 @@ def get_generate_keyboard():
     builder.adjust(1)
     return builder.as_markup()
 
+# Новая клавиатура для выбора количества
+def get_count_inline_keyboard():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="10", callback_data="set_count_10")
+    builder.button(text="30", callback_data="set_count_30")
+    builder.button(text="50", callback_data="set_count_50")
+    builder.button(text="100", callback_data="set_count_100")
+    builder.button(text="✏️ Своё количество", callback_data="set_count_custom")
+    builder.adjust(4, 1)
+    return builder.as_markup()
+
 def get_topup_keyboard():
     builder = InlineKeyboardBuilder()
     for req in (10, 20, 50):
@@ -218,7 +242,7 @@ def get_topup_keyboard():
     builder.adjust(1)
     return builder.as_markup()
 
-# ---------- Генерация ----------
+# ---------- Генерация: Плохие (Свободные) vs Красивые ----------
 def generate_bad_username(target_length: int, with_digits: bool = False) -> str:
     vowels = "aeiouy"
     consonants = "bcdfghjklmnpqrstvwxz"
@@ -234,7 +258,36 @@ def generate_bad_username(target_length: int, with_digits: bool = False) -> str:
         return name
     return "".join(random.choices(chars, k=target_length))
 
-def generate_nick_batch(count: int, length_mode: str, with_digits: bool) -> list[str]:
+def generate_beautiful_username(target_length: int) -> str:
+    VOWELS = "aeiouy"
+    CONSONANTS = "bcdfghjklmnpqrstvwxz"
+    CLUSTERS = ["vr", "kl", "tr", "gr", "zm", "kh", "ph", "br", "dr", "fl", "gl", "pl", "pr", "sk", "sl", "sm", "sn", "sp", "st", "sw", "th", "ch", "sh", "wh", "fr", "cr", "bl", "cl"]
+    DIPHTHONGS = ["ae", "ou", "ei", "ia", "yo", "ai", "au", "ea", "ie", "oa", "oi", "ue", "ui", "eo"]
+
+    for _ in range(50):
+        parts = []
+        total = 0
+        chunk = random.choice(CLUSTERS) if random.random() < 0.5 else random.choice(CONSONANTS)
+        parts.append(chunk)
+        total += len(chunk)
+        while total < target_length:
+            remaining = target_length - total
+            r = random.random()
+            if r < 0.55:
+                chunk = random.choice(DIPHTHONGS) if (remaining >= 2 and random.random() < 0.35) else random.choice(VOWELS)
+            else:
+                chunk = random.choice(CLUSTERS) if (remaining >= 2 and random.random() < 0.4) else random.choice(CONSONANTS)
+            if total + len(chunk) > target_length:
+                chunk = random.choice(VOWELS) if random.random() < 0.5 else random.choice(CONSONANTS)
+                if total + len(chunk) > target_length: break
+            parts.append(chunk)
+            total += len(chunk)
+        name = "".join(parts)
+        if len(name) == target_length and sum(1 for c in name if c in VOWELS) >= 2:
+            return name
+    return "".join(random.choices(VOWELS + CONSONANTS, k=target_length))
+
+def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admin_user: bool) -> list[str]:
     if length_mode == "len_5": lengths = [5]
     elif length_mode == "len_6_7": lengths = [6, 7]
     else: lengths = list(range(9, 13))
@@ -243,7 +296,10 @@ def generate_nick_batch(count: int, length_mode: str, with_digits: bool) -> list
     while len(result) < count and attempts < count * 50:
         attempts += 1
         L = random.choice(lengths)
-        nick = generate_bad_username(L, with_digits)
+        if is_admin_user:
+            nick = generate_beautiful_username(L)
+        else:
+            nick = generate_bad_username(L, with_digits)
         if nick not in seen:
             seen.add(nick)
             result.append(nick)
@@ -337,8 +393,7 @@ async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, 
     global account_checks
     if account_checks.get(client_name, 0) >= MAX_CHECKS_PER_ACC: return False, f"🚨 Лимит проверок исчерпан."
     tg_client = clients.get(client_name)
-    if not tg_client: 
-        return False, f"🚨 Ошибка: аккаунт не подключен."
+    if not tg_client: return False, f"🚨 Ошибка: аккаунт не подключен."
     if username.endswith('_bot'): return False, f"❌ @{username} — занят (бот)"
     try:
         await tg_client(functions.contacts.ResolveUsernameRequest(username=username))
@@ -364,7 +419,7 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
         return
     if not await get_client(client_name, message): return
     
-    names = generate_nick_batch(count_to_request, length_mode, with_digits)
+    names = generate_nick_batch(count_to_request, length_mode, with_digits, is_admin_mode(user_id))
     status_msg = await message.answer(f"🔍 Проверяю {len(names)} ников...")
     
     free_results, all_results = [], []
@@ -391,6 +446,7 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
 # ---------- СТАРТ ----------
 @dp.message(Command("start"))
 async def start(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
     await state.clear()
     user_id = m.from_user.id
     if user_id not in all_users:
@@ -414,6 +470,7 @@ async def start(m: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "check_sub")
 async def check_sub_callback(callback: types.CallbackQuery):
+    if is_banned(callback.from_user.id): return
     if not await check_subscriptions(callback.from_user.id):
         await callback.answer("❌ Ты подписался не на все каналы!", show_alert=True)
         return
@@ -424,10 +481,12 @@ async def check_sub_callback(callback: types.CallbackQuery):
 # ---------- ГЕНЕРАЦИЯ (МЕНЮ) ----------
 @dp.message(F.text == "🚀 Сгенерировать")
 async def generate_menu(m: types.Message):
+    if is_banned(m.from_user.id): return
     await m.answer("Выбери длину ников для генерации:", reply_markup=get_generate_keyboard())
 
 @dp.callback_query(F.data.startswith("len_"))
-async def set_length_callback(callback: types.CallbackQuery, state: FSMContext):
+async def set_length_callback(callback: types.CallbackQuery):
+    if is_banned(callback.from_user.id): return
     length_mode = callback.data
     user_id = callback.from_user.id
     if length_mode == "len_5" and not is_premium(user_id):
@@ -440,15 +499,45 @@ async def set_length_callback(callback: types.CallbackQuery, state: FSMContext):
     user_length_mode[user_id] = length_mode
     left = get_requests_left(user_id)
     
-    await callback.message.answer(f"📏 Выбрана длина: <b>{length_mode.replace('len_', '').replace('_', '-')} букв</b>\n"
-                                  f"📊 Осталось запросов: {left}\n\n"
-                                  f"✏️ Напиши, <b>сколько</b> ников сгенерировать:", 
-                                  reply_markup=types.ReplyKeyboardRemove(), parse_mode=ParseMode.HTML)
-    await state.set_state(CountState.waiting_for_count)
+    await callback.message.answer(
+        f"📏 Выбрана длина: <b>{length_mode.replace('len_', '').replace('_', '-')} букв</b>\n"
+        f"📊 Осталось запросов: {left}\n\n"
+        f"Выбери количество ников (или напиши своё):", 
+        reply_markup=get_count_inline_keyboard(), 
+        parse_mode=ParseMode.HTML
+    )
+    await callback.answer()
+
+# НОВЫЙ ОБРАБОТЧИК: Выбор количества через инлайн-кнопки
+@dp.callback_query(F.data.startswith("set_count_"))
+async def set_count_callback(callback: types.CallbackQuery, state: FSMContext):
+    if is_banned(callback.from_user.id): return
+    user_id = callback.from_user.id
+    val = callback.data.replace("set_count_", "")
+    
+    if val == "custom":
+        await callback.message.answer("✏️ Напиши, сколько ников сгенерировать (число):", reply_markup=types.ReplyKeyboardRemove())
+        await state.set_state(CountState.waiting_for_count)
+        await callback.answer()
+        return
+    
+    req = int(val)
+    left = get_requests_left(user_id)
+    if req > left:
+        await callback.answer(f"⛔️ Недостаточно запросов (нужно {req}, есть {left}).", show_alert=True)
+        return
+    
+    length_mode = user_length_mode.get(user_id, "len_6_7")
+    wd = user_with_digits.get(user_id, False)
+    
+    consume_requests(user_id, req)
+    await callback.message.edit_text(f"✅ Запускаю генерацию {req} ников...")
+    await run_generation_for_user(callback.message, req, length_mode, wd)
     await callback.answer()
 
 @dp.callback_query(F.data == "gen_settings")
 async def gen_settings(callback: types.CallbackQuery):
+    if is_banned(callback.from_user.id): return
     user_id = callback.from_user.id
     wd = user_with_digits.get(user_id, False)
     status = "Вкл ✅" if wd else "Выкл ❌"
@@ -459,19 +548,22 @@ async def gen_settings(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "toggle_digits")
 async def toggle_digits(callback: types.CallbackQuery):
+    if is_banned(callback.from_user.id): return
     user_id = callback.from_user.id
     user_with_digits[user_id] = not user_with_digits.get(user_id, False)
     await gen_settings(callback)
     await callback.answer("Обновлено!")
 
+# Этот обработчик остался для кнопки "Своё количество" (текстовый ввод)
 @dp.message(CountState.waiting_for_count)
 async def handle_count_input(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
     user_id = m.from_user.id
     if not m.text.isdigit(): return await m.answer("⚠️ Напиши число.")
     req = int(m.text)
     left = get_requests_left(user_id)
     if req > left:
-        await m.answer(f"⛔️ Недостаточно запросов (нужно {req}, есть {left}).")
+        await m.answer(f"⛔️ Недостаточно запросов (нужно {req}, есть {left}).", reply_markup=get_main_keyboard(user_id))
         await state.clear()
         return
     
@@ -482,46 +574,16 @@ async def handle_count_input(m: types.Message, state: FSMContext):
     await m.answer(f"✅ Запускаю генерацию {req} ников...", reply_markup=get_main_keyboard(user_id))
     await run_generation_for_user(m, req, length_mode, wd)
 
-# ---------- ОЦЕНКА (ФИКС) ----------
+# ---------- ОЦЕНКА (ЗАБЛОКИРОВАНА) ----------
 @dp.message(F.text == "⚖️ Оценка")
 async def eval_menu(m: types.Message, state: FSMContext):
-    await m.answer("Отправь мне юзернейм (например, <code>@hollian</code>), и я оценю его от 0 до 10 на основе звучания и похожести на бренд.", parse_mode=ParseMode.HTML)
-    await state.set_state(EvalState.waiting_for_username)
-
-# ИСПРАВЛЕНИЕ: Добавлен обработчик, который ловит текст в состоянии EvalState
-@dp.message(EvalState.waiting_for_username)
-async def eval_input(m: types.Message, state: FSMContext):
-    username = m.text.strip().replace("@", "")
-    
-    # Валидация ввода
-    if not username.isalnum():
-        await m.answer("⚠️ Юзернейм должен содержать только буквы и цифры (без пробелов).")
-        return
-    
-    await state.clear()
-    
-    # 1. Считаем баллы (эвристика)
-    score, details = await evaluate_username(username)
-    
-    # 2. Пытаемся проверить статус в ТГ
-    client_name = user_selected_app.get(m.from_user.id, "main")
-    status_text = "🔘 Не проверено (аккаунт Telethon ещё не подключен)"
-    
-    # Если аккаунт есть в памяти, проверяем
-    if client_name in clients:
-        is_free, status_text = await check_username_via_tg(username, client_name)
-    
-    text = (
-        f"⚖️ <b>Оценка юзернейма @{username}</b>\n\n"
-        f"⭐ <b>Балл:</b> {score}/10\n"
-        f"🔎 <b>Статус в TG:</b> {status_text}\n\n"
-        f"📝 <b>Анализ:</b>\n{details}"
-    )
-    await m.answer(text, parse_mode=ParseMode.Markdown, reply_markup=get_main_keyboard(m.from_user.id))
+    if is_banned(m.from_user.id): return
+    await m.answer("⚖️ Функция оценки временно недоступна. Мы работаем над её улучшением!", reply_markup=get_main_keyboard(m.from_user.id))
 
 # ---------- ПРОФИЛЬ ----------
 @dp.message(F.text == "👤 Профиль")
 async def profile_menu(m: types.Message):
+    if is_banned(m.from_user.id): return
     left = get_requests_left(m.from_user.id)
     prem = "✅ Активен" if is_premium(m.from_user.id) else "❌ Нет"
     refs = user_referrals.get(m.from_user.id, 0)
@@ -530,6 +592,7 @@ async def profile_menu(m: types.Message):
 # ---------- РЕФЕРАЛЫ ----------
 @dp.message(F.text == "🎁 Рефералы")
 async def referrals_menu(m: types.Message):
+    if is_banned(m.from_user.id): return
     user_id = m.from_user.id
     bot_info = await bot.get_me()
     ref_link = f"https://t.me/{bot_info.username}?start=ref_{user_id}"
@@ -539,6 +602,7 @@ async def referrals_menu(m: types.Message):
 # ---------- TIKTOK ЗАДАНИЯ ----------
 @dp.message(F.text == "📸 TikTok Задания")
 async def tiktok_menu(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
     text = (
         "📸 <b>Задание: Реклама в TikTok</b>\n\n"
         "🎯 <b>Условие:</b> писать под видео <b>Генератор юзернеймов</b>\n\n"
@@ -556,7 +620,7 @@ async def tiktok_menu(m: types.Message, state: FSMContext):
         "• Скриншот должен быть чётким и видно твой комментарий\n\n"
         "📸 <b>Как сдать:</b>\n"
         "Сделай скриншот своего комментария и отправь его сюда.\n\n"
-        "⏳ <b>Проверка:</b> от 1 часа до 24 часов. Как только модератор проверит — запросы придут автоматически!"
+        "⏳ <b>Проверка:</b> от 1 часа до 24 часов."
     )
     await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=types.ReplyKeyboardRemove())
     await m.answer("Отправь скриншот (можно несколько):")
@@ -564,10 +628,13 @@ async def tiktok_menu(m: types.Message, state: FSMContext):
 
 @dp.message(ScreenshotState.waiting_for_screenshot, F.photo | F.document)
 async def handle_screenshot(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
     user_id = m.from_user.id
+    stats["total_tiktok_requests"] += 1
+    save_state()
+    
     user_link = f"@{m.from_user.username}" if m.from_user.username else f"<a href='tg://user?id={user_id}'>Пользователь</a>"
     
-    # 1. Отправляем заявку (только текст) в канал
     builder = InlineKeyboardBuilder()
     builder.button(text="✅ Разрешить", callback_data=f"approve_{user_id}")
     builder.button(text="❌ Отклонить", callback_data=f"reject_{user_id}")
@@ -584,7 +651,6 @@ async def handle_screenshot(m: types.Message, state: FSMContext):
     except Exception as e:
         print(f"Ошибка отправки в канал: {e}")
 
-    # 2. Отправляем скриншоты админам в ЛС с кнопкой "Написать"
     builder_ls = InlineKeyboardBuilder()
     builder_ls.button(text="✉️ Написать юзеру", callback_data=f"reply_{user_id}")
     
@@ -611,13 +677,16 @@ async def handle_screenshot(m: types.Message, state: FSMContext):
 
 @dp.message(ScreenshotState.waiting_for_screenshot)
 async def handle_screenshot_wrong(m: types.Message):
+    if is_banned(m.from_user.id): return
     await m.answer("⚠️ Пожалуйста, отправь именно фото (скриншот).")
 
 # ---------- ОБРАБОТКА ЗАЯВОК ----------
 @dp.callback_query(F.data.startswith("approve_"))
 async def approve_request(callback: types.CallbackQuery):
+    if is_banned(callback.from_user.id): return
     user_id = int(callback.data.split("_")[1])
     user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + 5
+    stats["total_requests_issued"] += 5
     save_state()
     
     await callback.message.edit_text(f"✅ <b>Заявка одобрена!</b>\nЮзеру <code>{user_id}</code> начислено +5 запросов.", parse_mode=ParseMode.HTML)
@@ -628,6 +697,7 @@ async def approve_request(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("reject_"))
 async def reject_request(callback: types.CallbackQuery):
+    if is_banned(callback.from_user.id): return
     user_id = int(callback.data.split("_")[1])
     await callback.message.edit_text(f"❌ <b>Заявка отклонена.</b>\nПользователь <code>{user_id}</code> не получит запросы.", parse_mode=ParseMode.HTML)
     try:
@@ -638,6 +708,7 @@ async def reject_request(callback: types.CallbackQuery):
 # ---------- АНОНИМНЫЙ ОТВЕТ ----------
 @dp.callback_query(F.data.startswith("reply_"))
 async def reply_to_user_start(callback: types.CallbackQuery, state: FSMContext):
+    if is_banned(callback.from_user.id): return
     user_id = int(callback.data.split("_")[1])
     admin_reply_state[callback.from_user.id] = user_id
     await callback.message.answer(f"✉️ Напиши текст для анонимного ответа юзеру <code>{user_id}</code>:", parse_mode=ParseMode.HTML)
@@ -646,6 +717,7 @@ async def reply_to_user_start(callback: types.CallbackQuery, state: FSMContext):
 
 @dp.message(ReplyUserState.waiting_for_reply_text)
 async def reply_to_user_send(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
     admin_id = m.from_user.id
     user_id = admin_reply_state.get(admin_id)
     
@@ -668,9 +740,10 @@ async def reply_to_user_send(m: types.Message, state: FSMContext):
     await state.clear()
     admin_reply_state.pop(admin_id, None)
 
-# ---------- ОСТАЛЬНЫЕ ОБРАБОТЧИКИ ----------
+# ---------- ОПЛАТА ----------
 @dp.message(F.text == "💎 Купить Premium")
 async def buy_premium_msg(m: types.Message):
+    if is_banned(m.from_user.id): return
     builder = InlineKeyboardBuilder()
     builder.button(text=f"💎 Купить Premium — {PREMIUM_PRICE_STARS} ⭐", callback_data="buy_premium")
     if is_admin_mode(m.from_user.id): builder.button(text=f"🧪 Тест Premium — 1 ⭐", callback_data="buy_test_premium")
@@ -686,17 +759,20 @@ async def send_premium_invoice(chat_id: int, user_id: int, is_test: bool = False
 
 @dp.callback_query(F.data == "buy_premium")
 async def buy_premium(callback: types.CallbackQuery):
+    if is_banned(callback.from_user.id): return
     await send_premium_invoice(callback.message.chat.id, callback.from_user.id, is_test=False)
     await callback.answer()
 
 @dp.callback_query(F.data == "buy_test_premium")
 async def buy_test_premium(callback: types.CallbackQuery):
+    if is_banned(callback.from_user.id): return
     await send_premium_invoice(callback.message.chat.id, callback.from_user.id, is_test=True)
     await callback.answer()
 
 async def process_successful_payment_fake(chat_id: int, user_id: int, payload: str, total: int):
     if "premium" in payload:
         user_premium.add(user_id)
+        stats["total_premiums_bought"] += 1
         save_state()
         await bot.send_message(chat_id, f"💎 <b>Premium активирован! (ТЕСТ)</b>", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
 
@@ -706,33 +782,63 @@ async def process_pre_checkout(pre_checkout_q: types.PreCheckoutQuery):
 
 @dp.message(F.successful_payment)
 async def process_successful_payment(message: types.Message):
+    if is_banned(message.from_user.id): return
     if "premium" in message.successful_payment.invoice_payload:
         user_premium.add(message.from_user.id)
+        stats["total_premiums_bought"] += 1
         save_state()
         await message.answer("💎 <b>Premium активирован!</b>", reply_markup=get_main_keyboard(message.from_user.id), parse_mode=ParseMode.HTML)
 
+# ---------- АДМИН-ПАНЕЛЬ ----------
 @dp.message(F.text == "🛠 Админ-панель")
 async def show_admin_panel(m: types.Message):
+    if not is_admin_mode(m.from_user.id): return
     builder = InlineKeyboardBuilder()
     builder.button(text="⚙️ Приложение (аккаунты)", callback_data="adm_app")
     builder.button(text="📢 Рассылка", callback_data="adm_broadcast")
     builder.button(text="👤 Режим пользователя", callback_data="adm_user_mode")
     builder.button(text=f"🔮 Фейк-звёзды: {'Вкл' if m.from_user.id in admin_test_mode else 'Выкл'}", callback_data="adm_toggle_fake")
+    builder.button(text="📊 Статистика", callback_data="adm_stats")
     builder.adjust(1)
     await m.answer("🛠 <b>Админ-панель</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
 
+# НОВЫЙ ОБРАБОТЧИК: Статистика
+@dp.callback_query(F.data == "adm_stats")
+async def adm_stats(callback: types.CallbackQuery):
+    if not is_admin_mode(callback.from_user.id): return
+    
+    total_users = len(all_users)
+    total_premiums = len(user_premium)
+    total_extra = sum(user_extra_requests.values())
+    total_tiktok = stats.get("total_tiktok_requests", 0)
+    total_issued = stats.get("total_requests_issued", 0)
+    
+    text = (
+        f"📊 <b>Статистика бота:</b>\n\n"
+        f"👥 Всего пользователей: <b>{total_users}</b>\n"
+        f"💎 Premium куплено: <b>{total_premiums}</b>\n"
+        f"⚡ Запросов докуплено (всего): <b>{total_extra}</b>\n"
+        f"📸 Заявок на TikTok: <b>{total_tiktok}</b>\n"
+        f"🎁 Запросов выдано (TikTok): <b>{total_issued}</b>\n"
+    )
+    await callback.message.answer(text, parse_mode=ParseMode.HTML)
+    await callback.answer()
+
 @dp.callback_query(F.data == "adm_broadcast")
 async def adm_broadcast_start(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin_mode(callback.from_user.id): return
     await callback.message.answer("📢 Отправь текст для рассылки:")
     await state.set_state(BroadcastState.waiting_for_message)
     await callback.answer()
 
 @dp.message(BroadcastState.waiting_for_message)
 async def adm_broadcast_send(m: types.Message, state: FSMContext):
+    if not is_admin_mode(m.from_user.id): return
     await state.clear()
     status = await m.answer("⏳ Рассылка...")
     s, f = 0, 0
     for uid in all_users:
+        if is_banned(uid): continue
         try:
             await m.copy_to(uid)
             s += 1
@@ -742,6 +848,7 @@ async def adm_broadcast_send(m: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "adm_toggle_fake")
 async def adm_toggle_fake(callback: types.CallbackQuery):
+    if not is_admin_mode(callback.from_user.id): return
     if callback.from_user.id in admin_test_mode: admin_test_mode.remove(callback.from_user.id)
     else: admin_test_mode.add(callback.from_user.id)
     await show_admin_panel(callback.message)
@@ -749,6 +856,7 @@ async def adm_toggle_fake(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "adm_user_mode")
 async def adm_user_mode(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id): return
     admin_user_mode.add(callback.from_user.id)
     await callback.message.answer("👤 Режим пользователя включен. /offadv для выключения.", reply_markup=get_main_keyboard(callback.from_user.id))
 
@@ -760,6 +868,7 @@ async def offadv_command(message: types.Message):
 
 @dp.callback_query(F.data == "adm_app")
 async def adm_app(callback: types.CallbackQuery):
+    if not is_admin_mode(callback.from_user.id): return
     builder = InlineKeyboardBuilder()
     for name, data in all_accounts_data.items():
         builder.button(text=f"{name} ({MAX_CHECKS_PER_ACC - account_checks.get(name, 0)})", callback_data=f"set_app_{name}")
@@ -768,6 +877,7 @@ async def adm_app(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("set_app_"))
 async def set_app_callback(callback: types.CallbackQuery):
+    if not is_admin_mode(callback.from_user.id): return
     app_name = callback.data.replace("set_app_", "")
     user_selected_app[callback.from_user.id] = app_name
     await callback.message.edit_text(f"✅ Выбран {app_name}")
@@ -777,15 +887,11 @@ async def main():
     print("Запуск Spookyelite...")
     load_state()
     
-    # Регистрация всех команд и текстов
     dp.message.register(start, Command("start"))
     dp.message.register(offadv_command, Command("offadv"))
     
-    # Вот та самая строка, которой не хватало!
-    dp.message.register(eval_input, EvalState.waiting_for_username)
-    
     print("Бот запущен!")
     await dp.start_polling(bot)
-    
+
 if __name__ == "__main__":
     asyncio.run(main())
