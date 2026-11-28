@@ -44,7 +44,7 @@ admin_test_mode = set()
 admin_user_mode = set()
 
 # --- Чёрный список ---
-BANNED_USERS = {8649758177}
+BANNED_USERS = {8649758177, 6621617827} # Добавлен 6621617827
 
 # --- Каналы и Логи ---
 LOG_CHANNEL_ID = -1005650521549
@@ -83,7 +83,8 @@ all_accounts_data = {
 }
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_FILE = "limits.json"
+# Используем /data для сохранения на Volume
+DATA_FILE = "/data/limits.json"
 
 # ==========================================
 # КЛАССЫ СОСТОЯНИЙ
@@ -112,6 +113,8 @@ class ReplyUserState(StatesGroup):
 # ---------- Утилиты (JSON) ----------
 def load_state():
     global user_premium, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, all_users, stats
+    # Создаем папку /data на всякий случай (если Volume еще не примонтирован)
+    os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
     if not os.path.exists(DATA_FILE): return
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
@@ -222,7 +225,7 @@ def get_generate_keyboard():
     builder.adjust(1)
     return builder.as_markup()
 
-# Новая клавиатура для выбора количества
+# Клавиатура для выбора количества
 def get_count_inline_keyboard():
     builder = InlineKeyboardBuilder()
     builder.button(text="10", callback_data="set_count_10")
@@ -242,7 +245,7 @@ def get_topup_keyboard():
     builder.adjust(1)
     return builder.as_markup()
 
-# ---------- Генерация: Плохие (Свободные) vs Красивые ----------
+# ---------- Генерация ----------
 def generate_bad_username(target_length: int, with_digits: bool = False) -> str:
     vowels = "aeiouy"
     consonants = "bcdfghjklmnpqrstvwxz"
@@ -357,7 +360,10 @@ async def get_client(client_name: str, message: types.Message = None) -> Telegra
     if client_name in clients: return clients[client_name]
     if client_name not in all_accounts_data: return None
     data = all_accounts_data[client_name]
-    session_path = os.path.join(BASE_DIR, "main_belarus_1_session" if client_name == "main" else f"session_{client_name}")
+    
+    # Сохраняем сессии в /data, чтобы они не слетали при рестарте
+    session_path = os.path.join("/data", "main_belarus_1_session" if client_name == "main" else f"session_{client_name}")
+    
     client = TelegramClient(session_path, data["API_ID"], data["API_HASH"])
     await client.connect()
     if await client.is_user_authorized():
@@ -508,7 +514,7 @@ async def set_length_callback(callback: types.CallbackQuery):
     )
     await callback.answer()
 
-# НОВЫЙ ОБРАБОТЧИК: Выбор количества через инлайн-кнопки
+# Выбор количества через инлайн-кнопки
 @dp.callback_query(F.data.startswith("set_count_"))
 async def set_count_callback(callback: types.CallbackQuery, state: FSMContext):
     if is_banned(callback.from_user.id): return
@@ -554,7 +560,6 @@ async def toggle_digits(callback: types.CallbackQuery):
     await gen_settings(callback)
     await callback.answer("Обновлено!")
 
-# Этот обработчик остался для кнопки "Своё количество" (текстовый ввод)
 @dp.message(CountState.waiting_for_count)
 async def handle_count_input(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
@@ -802,7 +807,6 @@ async def show_admin_panel(m: types.Message):
     builder.adjust(1)
     await m.answer("🛠 <b>Админ-панель</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
 
-# НОВЫЙ ОБРАБОТЧИК: Статистика
 @dp.callback_query(F.data == "adm_stats")
 async def adm_stats(callback: types.CallbackQuery):
     if not is_admin_mode(callback.from_user.id): return
