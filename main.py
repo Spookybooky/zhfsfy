@@ -474,7 +474,6 @@ async def profile_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id):
         return
 
-    # Принудительно сбрасываем любые ожидающие состояния (FSM)
     await state.clear()
 
     user_id = m.from_user.id
@@ -482,7 +481,6 @@ async def profile_menu(m: types.Message, state: FSMContext):
     limit = get_daily_limit(user_id)
     used = get_daily_usage(user_id)
 
-    # Определяем статус
     if is_admin_mode(user_id):
         status = "🛠 Администратор"
     elif is_vip(user_id):
@@ -492,9 +490,21 @@ async def profile_menu(m: types.Message, state: FSMContext):
     else:
         status = "🆓 Обычный пользователь"
 
-    lvl1_count = len(user_referrals.get(user_id, []))
-    lvl2_count = len(user_referrals_lvl2.get(user_id, []))
-    earned = user_referral_stats.get(user_id, {}).get("earned", 0)
+    # БЕЗОПАСНЫЙ ПОДСЧЕТ РЕФЕРАЛОВ (фикс бага TypeError)
+    def safe_count(data_dict, u_id):
+        val = data_dict.get(u_id, 0)
+        if isinstance(val, int):
+            return val
+        return len(val)
+
+    lvl1_count = safe_count(user_referrals, user_id)
+    lvl2_count = safe_count(user_referrals_lvl2, user_id)
+    
+    earned_data = user_referral_stats.get(user_id, {})
+    if isinstance(earned_data, int):
+        earned = earned_data
+    else:
+        earned = earned_data.get("earned", 0)
 
     builder = InlineKeyboardBuilder()
     builder.button(text="🎁 Ввести промокод", callback_data="enter_promo")
@@ -523,7 +533,6 @@ async def profile_menu(m: types.Message, state: FSMContext):
         parse_mode=ParseMode.HTML,
         reply_markup=builder.as_markup()
     )
-
 @dp.message(F.text == "🎁 Рефералы", StateFilter(None))
 async def referrals_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
