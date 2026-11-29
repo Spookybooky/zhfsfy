@@ -51,7 +51,7 @@ tiktok_media_groups = {}
 MESSAGES = {
     "1": "👋 <b>Добро пожаловать!</b>\n\nТы в лучшем боте для генерации юзернеймов <b>Spookyelite</b>.",
     "2": "⚖️ <b>Оценка юзернеймов</b>\n\nНапиши ник, и я скажу его ценность.",
-    "3": "📸 <b>TikTok Задания</b>\n\nПиши комментарии, получай запросы!"
+    "3": "📸 <b>TikTok Задания</b>"
 }
 MESSAGES_PHOTOS = {}
 
@@ -77,13 +77,11 @@ user_daily_usage = {}
 user_extra_requests = {}
 user_premium = set()
 user_vip = set()
-user_referrals = {} # 1 уровень {user_id: [referred_ids]}
-referred_by = {}    # {referred_id: referrer_id}
-user_referrals_lvl2 = {} # 2 уровень {user_id: [referred_lvl2_ids]}
+user_referrals = {} 
+referred_by = {}    
+user_referrals_lvl2 = {}
+user_referral_stats = {}
 all_users = set()
-
-# --- НОВОЕ: Статистика рефералов ---
-user_referral_stats = {} # {user_id: {"lvl1": 0, "lvl2": 0, "earned": 0}}
 
 # --- Статистика ---
 stats = {
@@ -157,7 +155,6 @@ def _apply_state(data):
     user_prompts = {int(k): v for k, v in data.get("prompts", {}).items()}
     user_settings = {int(k): v for k, v in data.get("settings", {}).items()}
     
-    # Рефералы
     user_referrals = {int(k): v for k, v in data.get("referrals", {}).items()}
     referred_by = {int(k): v for k, v in data.get("referred_by", {}).items()}
     user_referrals_lvl2 = {int(k): v for k, v in data.get("referrals_lvl2", {}).items()}
@@ -337,7 +334,6 @@ def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admi
         if nick not in seen: seen.add(nick); result.append(nick)
     return result
 
-# СТРОГАЯ ОЦЕНКА
 async def evaluate_username(username: str) -> tuple[int, str]:
     username = username.lower().replace("@", "")
     length = len(username)
@@ -346,15 +342,11 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     score = 5
     reasons = []
 
-    # Штраф за мусор
     if any(c in username for c in "xzjq"): 
-        score -= 3
-        reasons.append("❌ Мусорные буквы")
+        score -= 3; reasons.append("❌ Мусорные буквы")
     
-    # Штраф за бренды и имена
     if re.search(r'(durov|telegram|tiktok|google|apple|microsoft|brand|store|shop|market|tech|soft|dev|admin|moder|support|help)', username):
-        score -= 4
-        reasons.append("❌ Бренд/Личность/Оскорбление")
+        score -= 4; reasons.append("❌ Бренд/Личность/Оскорбление")
 
     if length == 5: score += 3; reasons.append("✅ Идеальная длина")
     elif length in (6, 7): score += 1; reasons.append("✅ Хорошая длина")
@@ -501,7 +493,6 @@ async def check_sub_callback(callback: types.CallbackQuery):
     await callback.message.answer("✅ <b>Подписка подтверждена!</b>", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
     await callback.answer()
 
-# 5. Кнопка никогда не реагирует на другие кнопки
 @dp.message(F.text == "🚀 Сгенерировать")
 async def generate_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
@@ -559,7 +550,6 @@ async def handle_count_input(m: types.Message, state: FSMContext):
     await m.answer(f"✅ Запускаю генерацию {req} ников...", reply_markup=get_main_keyboard(user_id))
     await run_generation_for_user(m, req, length_mode, wd)
 
-# 5. Оценка - фикс от перехвата других кнопок
 @dp.message(F.text == "⚖️ Оценка")
 async def eval_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
@@ -570,7 +560,6 @@ async def eval_menu(m: types.Message, state: FSMContext):
 @dp.message(EvalState.waiting_for_username, F.text)
 async def eval_process(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
-    # Проверка, что это не другие кнопки
     if m.text in ["🚀 Сгенерировать", "⚖️ Оценка", "👤 Профиль", "🎁 Рефералы", "📸 TikTok Задания", "⚡ Купить запросы", "💎 Донат", "🛠 Админ-панель"]:
         return await state.clear()
     
@@ -578,7 +567,7 @@ async def eval_process(m: types.Message, state: FSMContext):
     await m.answer(f"⚖️ <b>Оценка @{m.text}: {score}/10</b>\n\n{details}", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
     await state.clear()
 
-# 7. Фикс профиля
+# 7. ФИКС ПРОФИЛЯ (Исправлены теги и статистика)
 @dp.message(F.text == "👤 Профиль")
 async def profile_menu(m: types.Message):
     if is_banned(m.from_user.id): return
@@ -590,7 +579,6 @@ async def profile_menu(m: types.Message):
     status = "👑 VIP" if is_vip(user_id) else ("✅ Premium" if user_id in user_premium else "❌ Нет")
     if is_admin_mode(user_id): status = "🛠 Админ"
     
-    # Статистика рефералов
     lvl1_count = len(user_referrals.get(user_id, []))
     lvl2_count = len(user_referrals_lvl2.get(user_id, []))
     earned = user_referral_stats.get(user_id, {}).get("earned", 0)
@@ -617,7 +605,6 @@ async def enter_promo_cb(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(PromoState.waiting_for_code)
     await callback.answer()
 
-# 6. Новая система рефералов
 @dp.message(F.text == "🎁 Рефералы")
 async def referrals_menu(m: types.Message):
     if is_banned(m.from_user.id): return
@@ -636,7 +623,34 @@ async def referrals_menu(m: types.Message):
     )
     await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
 
-# --- НОВЫЙ TIKTOK С АЛЬБОМАМИ ---
+# ПОЛНЫЙ ТЕКСТ TIKTOK (Возвращен)
+@dp.message(F.text == "📸 TikTok Задания")
+async def tiktok_menu(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
+    text = (
+        "📸 <b>Задание: Реклама в TikTok</b>\n\n"
+        "🎯 <b>Условие:</b> писать под видео <b>Генератор юзернеймов</b>\n\n"
+        "📋 <b>Инструкция:</b>\n"
+        "1️⃣ Заходим в TikTok и нажимаем поиск\n"
+        "2️⃣ Вводим одно из этих слов (нажми, чтобы скопировать):\n"
+        "<code>Генератор юзернеймов</code>\n"
+        "<code>Генератор username tg</code>\n\n"
+        "3️⃣ Заходим в комментарии под <b>чужими</b> популярными видео и пишем:\n"
+        "<code>Генерировал тут @spookyelitebot</code>\n"
+        "<code>Лучший генератор юзеров @spookyelitebot</code>\n\n"
+        "💰 <b>Расценка:</b>\n"
+        "<b>1 комментарий = 1 запрос</b>\n"
+        "<b>10 комментариев = 10 запросов</b>\n\n"
+        "⚠️ <b>Условия:</b>\n"
+        "• Писать только под <b>новыми</b> и <b>популярными</b> видео\n"
+        "• Скриншот должен быть чётким и видно твой комментарий\n\n"
+        "📸 <b>Как сдать:</b>\n"
+        "Сделай скриншоты своих комментариев и отправь их сюда.\n\n"
+        "⏳ <b>Проверка:</b> от 1 часа до 24 часов."
+    )
+    await m.answer(text, parse_mode=ParseMode.HTML)
+    await state.set_state(ScreenshotState.waiting_for_screenshot)
+
 async def process_tiktok_group(user_id: int, message: types.Message, state: FSMContext):
     data = tiktok_media_groups.pop(user_id, None)
     if not data: return
@@ -658,14 +672,6 @@ async def process_tiktok_group(user_id: int, message: types.Message, state: FSMC
     except: pass
     await state.clear()
     await message.answer("✅ <b>Все скрины получены!</b> Ожидайте проверки.", reply_markup=get_main_keyboard(user_id))
-
-@dp.message(F.text == "📸 TikTok Задания")
-async def tiktok_menu(m: types.Message, state: FSMContext):
-    if is_banned(m.from_user.id): return
-    text = MESSAGES.get("3", "📸 <b>TikTok Задания</b>\n\nПиши комментарии, получай запросы!")
-    text += "\n\n📸 Отправь скриншоты сюда."
-    await m.answer(text, parse_mode=ParseMode.HTML)
-    await state.set_state(ScreenshotState.waiting_for_screenshot)
 
 @dp.message(ScreenshotState.waiting_for_screenshot, F.photo | F.document)
 async def handle_screenshot(m: types.Message, state: FSMContext):
@@ -716,17 +722,14 @@ async def reject_tk(callback: types.CallbackQuery):
     except: pass
     await callback.answer("Отклонено!")
 
-# --- ПОКУПКИ И РЕФЕРАЛЫ (ПРОЦЕНТЫ) ---
+# --- ПОКУПКИ И РЕФЕРАЛЫ ---
 async def process_referral_purchase(user_id: int):
     if user_id not in referred_by: return
-    
-    # 1 уровень
     lvl1_id = referred_by[user_id]
     user_extra_requests[lvl1_id] = user_extra_requests.get(lvl1_id, 0) + 5
     if lvl1_id not in user_referral_stats: user_referral_stats[lvl1_id] = {"earned": 0}
     user_referral_stats[lvl1_id]["earned"] += 5
     
-    # 2 уровень
     if lvl1_id in referred_by:
         lvl2_id = referred_by[lvl1_id]
         user_extra_requests[lvl2_id] = user_extra_requests.get(lvl2_id, 0) + 2
@@ -791,7 +794,6 @@ async def topup_buy(callback: types.CallbackQuery):
     await bot.send_invoice(chat_id=callback.message.chat.id, title=f"⚡ Пополнение ({requests})", description=f"{requests} запросов", payload=f"topup_{requests}", provider_token="", currency="XTR", prices=[LabeledPrice(label=f"{requests} запросов", amount=calc_stars_for_requests(requests))], start_parameter="topup")
     await callback.answer()
 
-# 8. Фикс кнопки "Своё количество"
 @dp.callback_query(F.data == "topup_custom")
 async def topup_custom(callback: types.CallbackQuery, state: FSMContext):
     if is_banned(callback.from_user.id): return
@@ -823,7 +825,6 @@ async def topup_custom_amount(m: types.Message, state: FSMContext):
         parse_mode=ParseMode.HTML
     )
 
-# 3. Команда /balance
 @dp.message(Command("balance"))
 async def balance_cmd(m: types.Message):
     if not is_admin(m.from_user.id): return
@@ -850,7 +851,6 @@ async def show_admin_panel(m: types.Message, state: FSMContext):
     builder.adjust(1)
     await m.answer("🛠 <b>Админ-панель</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
 
-# Промокоды
 @dp.callback_query(F.data == "adm_create_promo")
 async def adm_create_promo(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer("Введи название промокода:"); await state.set_state(PromoState.waiting_for_code); await callback.answer()
@@ -880,7 +880,6 @@ async def adm_promo_channels(m: types.Message, state: FSMContext):
     PROMOCODES[data["code"]] = {"req": data["req"], "activations": data["act"], "used_by": [], "channels": channels}
     save_state(); await m.answer(f"✅ Промокод `{data['code']}` создан!", reply_markup=get_main_keyboard(m.from_user.id)); await state.clear()
 
-# Ввод промокода
 @dp.message(PromoState.waiting_for_code)
 async def promo_enter(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
@@ -929,7 +928,6 @@ async def skip_promo(callback: types.CallbackQuery):
     user_extra_requests[callback.from_user.id] = user_extra_requests.get(callback.from_user.id, 0) + promo["req"]; save_state()
     await callback.message.edit_text(f"🎉 Активирован! +{promo['req']} запросов."); await callback.answer()
 
-# --- /message ---
 @dp.callback_query(F.data == "adm_msg_menu")
 async def adm_msg_menu(callback: types.CallbackQuery):
     await callback.message.answer("⚙️ <b>Редактор меню</b>\n\n/message 1 - Приветствие\n/message 2 - Оценка\n/message 3 - TikTok"); await callback.answer()
@@ -951,7 +949,6 @@ async def edit_msg_photo(m: types.Message, state: FSMContext):
     data = await state.get_data(); MESSAGES_PHOTOS[data["msg_key"]] = m.photo[-1].file_id; save_state()
     await m.answer("✅ Картинка обновлена!", reply_markup=get_main_keyboard(m.from_user.id)); await state.clear()
 
-# --- БАНЫ ---
 @dp.callback_query(F.data == "adm_ban_menu")
 async def adm_ban_menu(callback: types.CallbackQuery):
     builder = InlineKeyboardBuilder(); builder.button(text="🚫 Забанить", callback_data="adm_ban_user"); builder.button(text="✅ Разбанить", callback_data="adm_unban_user"); builder.adjust(1)
