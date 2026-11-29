@@ -12,7 +12,7 @@ import llmf
 from datetime import datetime, date, timedelta
 from urllib.parse import quote
 from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from aiogram.enums import ParseMode, ChatMemberStatus
 from aiogram.types import KeyboardButton, LabeledPrice, InputMediaPhoto
 from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
@@ -42,12 +42,10 @@ admin_reply_state = {}
 pending_referrals = {}
 TEMP_DIGITS_CHOICE = {} 
 
-# --- НОВОЕ: Промокоды и заявки TikTok ---
 PROMOCODES = {}
 user_requests_for_tiktok = {}
 tiktok_media_groups = {}
 
-# --- Динамические тексты ---
 MESSAGES = {
     "1": "👋 <b>Добро пожаловать!</b>\n\nТы в лучшем боте для генерации юзернеймов <b>Spookyelite</b>.",
     "2": "⚖️ <b>Оценка юзернеймов</b>\n\nНапиши ник, и я скажу его ценность.",
@@ -55,19 +53,15 @@ MESSAGES = {
 }
 MESSAGES_PHOTOS = {}
 
-# --- Админы и их режимы ---
 ADMIN_IDS = {6621617827, 8634623610, 7326365411}
 admin_test_mode = set()
 admin_user_mode = set()
 
-# --- Чёрный список ---
 BANNED_USERS = {8649758177, 6621617827}
 
-# --- Каналы и Логи ---
 LOG_CHANNEL_ID = -1005650521549
 REQUIRED_CHANNELS = [-1003788328996, -1003790642266, -1006066788883]
 
-# --- Лимиты ---
 DAILY_LIMIT = 10
 PREMIUM_DAILY_LIMIT = 15
 VIP_DAILY_LIMIT = 20
@@ -83,7 +77,6 @@ user_referrals_lvl2 = {}
 user_referral_stats = {}
 all_users = set()
 
-# --- Статистика ---
 stats = {
     "total_tiktok_requests": 0,
     "total_requests_issued": 0,
@@ -91,12 +84,10 @@ stats = {
     "total_vips_bought": 0
 }
 
-# --- Цены ---
 PREMIUM_PRICE_STARS = 30
 VIP_PRICE_STARS = 50
 MIN_STARS_PER_REQUEST = 0.85
 
-# --- Лимиты аккаунтов ---
 MAX_CHECKS_PER_ACC = 200
 SAFE_LIMIT = MAX_CHECKS_PER_ACC - 1 
 account_checks = {name: 0 for name in ["main", "acc_1", "acc_2", "acc_3", "acc_4", "acc_5"]}
@@ -112,9 +103,6 @@ all_accounts_data = {
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = "/data/limits.json"
 
-# ==========================================
-# КЛАССЫ СОСТОЯНИЙ
-# ==========================================
 class PromptState(StatesGroup): waiting_for_prompt = State()
 class AddAccState(StatesGroup): waiting_for_api_id = State(); waiting_for_api_hash = State(); waiting_for_phone = State(); waiting_for_code = State()
 class CountState(StatesGroup): waiting_for_count = State()
@@ -140,30 +128,22 @@ class EditMsgState(StatesGroup):
 class EvalState(StatesGroup):
     waiting_for_username = State()
 
-# ==========================================
-# УТИЛИТЫ И СОХРАНЕНИЕ
-# ==========================================
 def _apply_state(data):
     global user_premium, user_vip, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, user_referrals_lvl2, all_users, stats, account_checks, pending_referrals, BANNED_USERS, PROMOCODES, MESSAGES, MESSAGES_PHOTOS, user_referral_stats
     user_premium = set(data.get("premium", []))
     user_vip = set(data.get("vip", []))
     user_extra_requests = {int(k): v for k, v in data.get("extra", {}).items()}
-    
     raw_daily = data.get("daily", {})
     user_daily_usage = {int(k): v for k, v in raw_daily.items()}
-
     user_prompts = {int(k): v for k, v in data.get("prompts", {}).items()}
     user_settings = {int(k): v for k, v in data.get("settings", {}).items()}
-    
     user_referrals = {int(k): v for k, v in data.get("referrals", {}).items()}
     referred_by = {int(k): v for k, v in data.get("referred_by", {}).items()}
     user_referrals_lvl2 = {int(k): v for k, v in data.get("referrals_lvl2", {}).items()}
     user_referral_stats = {int(k): v for k, v in data.get("referral_stats", {}).items()}
-    
     pending_referrals = {int(k): v for k, v in data.get("pending_referrals", {}).items()}
     all_users = set(data.get("all_users", []))
     stats.update(data.get("stats", {}))
-    
     if "checks" in data: account_checks.update(data["checks"])
     if "banned" in data: BANNED_USERS = set(data["banned"])
     if "promocodes" in data: PROMOCODES = data["promocodes"]
@@ -176,7 +156,6 @@ def load_state():
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f: _apply_state(json.load(f))
         except Exception as e: print(f"[!] Ошибка файла: {e}")
-        
     b64_data = os.getenv("BOT_STATE_B64")
     if b64_data:
         try:
@@ -311,7 +290,6 @@ def get_topup_keyboard():
     builder.adjust(1)
     return builder.as_markup()
 
-# ---------- Генерация ----------
 def generate_username_by_luck(target_length: int, vip_bonus: bool, with_digits: bool = False) -> str:
     vowels = "aeiouy"
     consonants = "bcdfghjklmnpqrstvwxz"
@@ -344,7 +322,6 @@ async def evaluate_username(username: str) -> tuple[int, str]:
 
     if any(c in username for c in "xzjq"): 
         score -= 3; reasons.append("❌ Мусорные буквы")
-    
     if re.search(r'(durov|telegram|tiktok|google|apple|microsoft|brand|store|shop|market|tech|soft|dev|admin|moder|support|help)', username):
         score -= 4; reasons.append("❌ Бренд/Личность/Оскорбление")
 
@@ -366,7 +343,6 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     score = max(0, min(10, score))
     return score, "\n".join(reasons)
 
-# ---------- Telethon ----------
 async def get_client(client_name: str, message: types.Message = None) -> TelegramClient:
     global clients
     if client_name in clients: return clients[client_name]
@@ -457,7 +433,6 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
                 final_msg += f"👤 <b>@{nick}</b>\n📈 Ценность: <b>{score}/10</b>\n\n"
         for j in range(0, len(final_msg), 4000): await message.answer(final_msg[j:j+4000], parse_mode=ParseMode.HTML)
 
-# ---------- ОСНОВНЫЕ ХЕНДЛЕРЫ ----------
 @dp.message(Command("start"))
 async def start(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
@@ -493,11 +468,121 @@ async def check_sub_callback(callback: types.CallbackQuery):
     await callback.message.answer("✅ <b>Подписка подтверждена!</b>", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
     await callback.answer()
 
-@dp.message(F.text == "🚀 Сгенерировать")
+# --- ГЛАВНЫЕ КНОПКИ (С ЗАЩИТОЙ ОТ ПЕРЕХВАТА) ---
+
+@dp.message(F.text == "🚀 Сгенерировать", StateFilter(None))
 async def generate_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
-    await state.clear()
     await m.answer("Выбери длину ников для генерации:", reply_markup=get_generate_keyboard(m.from_user.id))
+
+@dp.message(F.text == "👤 Профиль", StateFilter(None))
+async def profile_menu(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
+    user_id = m.from_user.id
+    
+    left = get_requests_left(user_id)
+    limit = get_daily_limit(user_id)
+    
+    status = "👑 VIP" if is_vip(user_id) else ("✅ Premium" if user_id in user_premium else "❌ Нет")
+    if is_admin_mode(user_id): status = "🛠 Админ"
+    
+    lvl1_count = len(user_referrals.get(user_id, []))
+    lvl2_count = len(user_referrals_lvl2.get(user_id, []))
+    earned = user_referral_stats.get(user_id, {}).get("earned", 0)
+    
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🎁 Ввести промокод", callback_data="enter_promo")
+    
+    await m.answer(
+        f"👤 <b>Твой профиль:</b>\n\n"
+        f"🆔 ID: <code>{user_id}</code>\n"
+        f"📊 Запросов: <b>{left}/{limit}</b>\n"
+        f"📈 Дневной лимит: <b>{limit}/{limit}</b>\n"
+        f"💎 Статус: <b>{status}</b>\n\n"
+        f"— Приглашено рефералов 1 ур. - <b>{lvl1_count}</b>\n"
+        f"— Приглашено рефералов 2 ур. - <b>{lvl2_count}</b>\n"
+        f"🤝 Запросов с рефералов: <b>{earned}</b>", 
+        parse_mode=ParseMode.HTML, 
+        reply_markup=builder.as_markup()
+    )
+
+@dp.message(F.text == "🎁 Рефералы", StateFilter(None))
+async def referrals_menu(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
+    ref_link = f"https://t.me/{(await bot.get_me()).username}?start=ref_{m.from_user.id}"
+    text = (
+        f"🎁 <b>Реферальная система</b>\n\n"
+        f"Приглашай друзей и получай процент с каждой их покупки:\n\n"
+        f"<b>👤 1 уровень</b> — друг, который пришёл по твоей ссылке\n"
+        f"<b>👥 2 уровень</b> — друг твоего друга\n\n"
+        f"💰 <b>Сколько ты получаешь:</b>\n"
+        f"1 уровень — <b>3 запроса</b> за его вход и <b>5 запросов</b> за покупку любого тарифа/пакета\n"
+        f"2 уровень — <b>2 запроса</b> за любую покупку тарифа/пакета\n\n"
+        f"🎁 Друг получает <b>2 запроса</b> за регистрацию по твоей ссылке.\n"
+        f"<i>Реферал засчитывается только если он потратит лимит запросов.</i>\n\n"
+        f"🔗 Твоя ссылка:\n<code>{ref_link}</code>"
+    )
+    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+
+@dp.message(F.text == "📸 TikTok Задания", StateFilter(None))
+async def tiktok_menu(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
+    text = (
+        "📸 <b>Задание: Реклама в TikTok</b>\n\n"
+        "🎯 <b>Условие:</b> писать под видео <b>Генератор юзернеймов</b>\n\n"
+        "📋 <b>Инструкция:</b>\n"
+        "1️⃣ Заходим в TikTok и нажимаем поиск\n"
+        "2️⃣ Вводим одно из этих слов (нажми, чтобы скопировать):\n"
+        "<code>Генератор юзернеймов</code>\n"
+        "<code>Генератор username tg</code>\n\n"
+        "3️⃣ Заходим в комментарии под <b>чужими</b> популярными видео и пишем:\n"
+        "<code>Генерировал тут @spookyelitebot</code>\n"
+        "<code>Лучший генератор юзеров @spookyelitebot</code>\n\n"
+        "💰 <b>Расценка:</b>\n"
+        "<b>1 комментарий = 1 запрос</b>\n"
+        "<b>10 комментариев = 10 запросов</b>\n\n"
+        "⚠️ <b>Условия:</b>\n"
+        "• Писать только под <b>новыми</b> и <b>популярными</b> видео\n"
+        "• Скриншот должен быть чётким и видно твой комментарий\n\n"
+        "📸 <b>Как сдать:</b>\n"
+        "Сделай скриншоты своих комментариев и отправь их сюда.\n\n"
+        "⏳ <b>Проверка:</b> от 1 часа до 24 часов."
+    )
+    await m.answer(text, parse_mode=ParseMode.HTML)
+    await state.set_state(ScreenshotState.waiting_for_screenshot)
+
+@dp.message(F.text == "⚡ Купить запросы", StateFilter(None))
+async def buy_requests_msg(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
+    await m.answer("⚡ <b>Пополнение запросов</b>", reply_markup=get_topup_keyboard(), parse_mode=ParseMode.HTML)
+
+@dp.message(F.text == "💎 Донат", StateFilter(None))
+async def donate_menu(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ Купить Premium — 30 ⭐", callback_data="buy_premium")
+    builder.button(text="👑 Купить VIP — 50 ⭐", callback_data="buy_vip")
+    builder.adjust(1)
+    await m.answer("💎 <b>Донат и Подписки</b>\n\nPremium (30⭐): 15 запросов + 5 букв.\nVIP (50⭐): 20 запросов + удача.", parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
+
+@dp.message(F.text == "⚖️ Оценка", StateFilter(None))
+async def eval_menu(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
+    await m.answer(MESSAGES.get("2", "Напиши ник для оценки."))
+    await state.set_state(EvalState.waiting_for_username)
+
+# --- ОСТАЛЬНЫЕ ХЕНДЛЕРЫ ---
+
+@dp.message(EvalState.waiting_for_username, F.text)
+async def eval_process(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
+    # Защита от нажатия других кнопок во время состояния
+    if m.text in ["🚀 Сгенерировать", "⚖️ Оценка", "👤 Профиль", "🎁 Рефералы", "📸 TikTok Задания", "⚡ Купить запросы", "💎 Донат", "🛠 Админ-панель"]:
+        return await state.clear()
+        
+    score, details = await evaluate_username(m.text)
+    await m.answer(f"⚖️ <b>Оценка @{m.text}: {score}/10</b>\n\n{details}", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+    await state.clear()
 
 @dp.callback_query(F.data.startswith("len_"))
 async def set_length_callback(callback: types.CallbackQuery):
@@ -550,106 +635,11 @@ async def handle_count_input(m: types.Message, state: FSMContext):
     await m.answer(f"✅ Запускаю генерацию {req} ников...", reply_markup=get_main_keyboard(user_id))
     await run_generation_for_user(m, req, length_mode, wd)
 
-@dp.message(F.text == "⚖️ Оценка")
-async def eval_menu(m: types.Message, state: FSMContext):
-    if is_banned(m.from_user.id): return
-    await state.clear()
-    await m.answer(MESSAGES.get("2", "Напиши ник для оценки."))
-    await state.set_state(EvalState.waiting_for_username)
-
-@dp.message(EvalState.waiting_for_username, F.text)
-async def eval_process(m: types.Message, state: FSMContext):
-    if is_banned(m.from_user.id): return
-    if m.text in ["🚀 Сгенерировать", "⚖️ Оценка", "👤 Профиль", "🎁 Рефералы", "📸 TikTok Задания", "⚡ Купить запросы", "💎 Донат", "🛠 Админ-панель"]:
-        return await state.clear()
-    
-    score, details = await evaluate_username(m.text)
-    await m.answer(f"⚖️ <b>Оценка @{m.text}: {score}/10</b>\n\n{details}", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
-    await state.clear()
-
-# 7. ФИКС ПРОФИЛЯ (Исправлены теги и статистика)
-@dp.message(F.text == "👤 Профиль")
-async def profile_menu(m: types.Message):
-    if is_banned(m.from_user.id): return
-    user_id = m.from_user.id
-    
-    left = get_requests_left(user_id)
-    limit = get_daily_limit(user_id)
-    
-    status = "👑 VIP" if is_vip(user_id) else ("✅ Premium" if user_id in user_premium else "❌ Нет")
-    if is_admin_mode(user_id): status = "🛠 Админ"
-    
-    lvl1_count = len(user_referrals.get(user_id, []))
-    lvl2_count = len(user_referrals_lvl2.get(user_id, []))
-    earned = user_referral_stats.get(user_id, {}).get("earned", 0)
-    
-    builder = InlineKeyboardBuilder()
-    builder.button(text="🎁 Ввести промокод", callback_data="enter_promo")
-    
-    await m.answer(
-        f"👤 <b>Твой профиль:</b>\n\n"
-        f"🆔 ID: <code>{user_id}</code>\n"
-        f"📊 Запросов: <b>{left}/{limit}</b>\n"
-        f"📈 Дневной лимит: <b>{limit}/{limit}</b>\n"
-        f"💎 Статус: <b>{status}</b>\n\n"
-        f"— Приглашено рефералов 1 ур. - <b>{lvl1_count}</b>\n"
-        f"— Приглашено рефералов 2 ур. - <b>{lvl2_count}</b>\n"
-        f"🤝 Запросов с рефералов: <b>{earned}</b>", 
-        parse_mode=ParseMode.HTML, 
-        reply_markup=builder.as_markup()
-    )
-
 @dp.callback_query(F.data == "enter_promo")
 async def enter_promo_cb(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer("🎁 Введи промокод (или /cancel):")
     await state.set_state(PromoState.waiting_for_code)
     await callback.answer()
-
-@dp.message(F.text == "🎁 Рефералы")
-async def referrals_menu(m: types.Message):
-    if is_banned(m.from_user.id): return
-    ref_link = f"https://t.me/{(await bot.get_me()).username}?start=ref_{m.from_user.id}"
-    text = (
-        f"🎁 <b>Реферальная система</b>\n\n"
-        f"Приглашай друзей и получай процент с каждой их покупки:\n\n"
-        f"<b>👤 1 уровень</b> — друг, который пришёл по твоей ссылке\n"
-        f"<b>👥 2 уровень</b> — друг твоего друга\n\n"
-        f"💰 <b>Сколько ты получаешь:</b>\n"
-        f"1 уровень — <b>3 запроса</b> за его вход и <b>5 запросов</b> за покупку любого тарифа/пакета\n"
-        f"2 уровень — <b>2 запроса</b> за любую покупку тарифа/пакета\n\n"
-        f"🎁 Друг получает <b>2 запроса</b> за регистрацию по твоей ссылке.\n"
-        f"<i>Реферал засчитывается только если он потратит лимит запросов.</i>\n\n"
-        f"🔗 Твоя ссылка:\n<code>{ref_link}</code>"
-    )
-    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
-
-# ПОЛНЫЙ ТЕКСТ TIKTOK (Возвращен)
-@dp.message(F.text == "📸 TikTok Задания")
-async def tiktok_menu(m: types.Message, state: FSMContext):
-    if is_banned(m.from_user.id): return
-    text = (
-        "📸 <b>Задание: Реклама в TikTok</b>\n\n"
-        "🎯 <b>Условие:</b> писать под видео <b>Генератор юзернеймов</b>\n\n"
-        "📋 <b>Инструкция:</b>\n"
-        "1️⃣ Заходим в TikTok и нажимаем поиск\n"
-        "2️⃣ Вводим одно из этих слов (нажми, чтобы скопировать):\n"
-        "<code>Генератор юзернеймов</code>\n"
-        "<code>Генератор username tg</code>\n\n"
-        "3️⃣ Заходим в комментарии под <b>чужими</b> популярными видео и пишем:\n"
-        "<code>Генерировал тут @spookyelitebot</code>\n"
-        "<code>Лучший генератор юзеров @spookyelitebot</code>\n\n"
-        "💰 <b>Расценка:</b>\n"
-        "<b>1 комментарий = 1 запрос</b>\n"
-        "<b>10 комментариев = 10 запросов</b>\n\n"
-        "⚠️ <b>Условия:</b>\n"
-        "• Писать только под <b>новыми</b> и <b>популярными</b> видео\n"
-        "• Скриншот должен быть чётким и видно твой комментарий\n\n"
-        "📸 <b>Как сдать:</b>\n"
-        "Сделай скриншоты своих комментариев и отправь их сюда.\n\n"
-        "⏳ <b>Проверка:</b> от 1 часа до 24 часов."
-    )
-    await m.answer(text, parse_mode=ParseMode.HTML)
-    await state.set_state(ScreenshotState.waiting_for_screenshot)
 
 async def process_tiktok_group(user_id: int, message: types.Message, state: FSMContext):
     data = tiktok_media_groups.pop(user_id, None)
@@ -722,7 +712,6 @@ async def reject_tk(callback: types.CallbackQuery):
     except: pass
     await callback.answer("Отклонено!")
 
-# --- ПОКУПКИ И РЕФЕРАЛЫ ---
 async def process_referral_purchase(user_id: int):
     if user_id not in referred_by: return
     lvl1_id = referred_by[user_id]
@@ -735,15 +724,6 @@ async def process_referral_purchase(user_id: int):
         user_extra_requests[lvl2_id] = user_extra_requests.get(lvl2_id, 0) + 2
         if lvl2_id not in user_referral_stats: user_referral_stats[lvl2_id] = {"earned": 0}
         user_referral_stats[lvl2_id]["earned"] += 2
-
-@dp.message(F.text == "💎 Донат")
-async def donate_menu(m: types.Message):
-    if is_banned(m.from_user.id): return
-    builder = InlineKeyboardBuilder()
-    builder.button(text="✅ Купить Premium — 30 ⭐", callback_data="buy_premium")
-    builder.button(text="👑 Купить VIP — 50 ⭐", callback_data="buy_vip")
-    builder.adjust(1)
-    await m.answer("💎 <b>Донат и Подписки</b>\n\nPremium (30⭐): 15 запросов + 5 букв.\nVIP (50⭐): 20 запросов + удача.", parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
 
 @dp.callback_query(F.data == "buy_premium")
 async def buy_premium(callback: types.CallbackQuery):
@@ -777,12 +757,6 @@ async def process_successful_payment(message: types.Message):
             user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + requests; save_state()
             await process_referral_purchase(user_id)
             await message.answer(f"⚡ Зачислено +{requests} запросов.", reply_markup=get_main_keyboard(user_id))
-
-@dp.message(F.text == "⚡ Купить запросы")
-async def buy_requests_msg(m: types.Message, state: FSMContext):
-    if is_banned(m.from_user.id): return
-    await state.clear()
-    await m.answer("⚡ <b>Пополнение запросов</b>", reply_markup=get_topup_keyboard(), parse_mode=ParseMode.HTML)
 
 @dp.callback_query(F.data == "topup_menu")
 async def topup_menu(callback: types.CallbackQuery):
@@ -835,10 +809,9 @@ async def balance_cmd(m: types.Message):
         await m.answer(f"❌ Ошибка получения баланса: {e}")
 
 # --- АДМИН-ПАНЕЛЬ ---
-@dp.message(F.text == "🛠 Админ-панель")
+@dp.message(F.text == "🛠 Админ-панель", StateFilter(None))
 async def show_admin_panel(m: types.Message, state: FSMContext):
     if not is_admin_mode(m.from_user.id): return
-    await state.clear()
     builder = InlineKeyboardBuilder()
     builder.button(text="⚙️ Приложение (аккаунты)", callback_data="adm_app")
     builder.button(text="📢 Рассылка", callback_data="adm_broadcast")
@@ -1026,7 +999,6 @@ async def set_app_callback(callback: types.CallbackQuery):
     app_name = callback.data.replace("set_app_", ""); user_selected_app[callback.from_user.id] = app_name
     await callback.message.edit_text(f"✅ Выбран {app_name}")
 
-# --- ЗАПУСК ---
 async def main():
     print("Запуск Spookyelite...")
     load_state()
