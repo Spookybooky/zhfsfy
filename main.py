@@ -12,7 +12,7 @@ import llmf
 from datetime import datetime, date, timedelta
 from urllib.parse import quote
 from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import Command, StateFilter
+from aiogram.filters import Command
 from aiogram.enums import ParseMode, ChatMemberStatus
 from aiogram.types import KeyboardButton, LabeledPrice, InputMediaPhoto
 from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
@@ -301,7 +301,7 @@ def generate_username_by_luck(target_length: int, vip_bonus: bool, with_digits: 
     chars = vowels + consonants * 4 + ("0123456789" if with_digits else "")
     return "".join(random.choices(chars, k=target_length))
 
-def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admin_user: bool, is_vip_user: bool) -> list[str]:
+def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admin_user: bool, is_vip_user: bool) -> list:
     lengths = [5] if length_mode == "len_5" else ([6, 7] if length_mode == "len_6_7" else list(range(9, 13)))
     result, seen, attempts = [], set(), 0
     while len(result) < count and attempts < count * 50:
@@ -312,7 +312,7 @@ def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admi
         if nick not in seen: seen.add(nick); result.append(nick)
     return result
 
-async def evaluate_username(username: str) -> tuple[int, str]:
+async def evaluate_username(username: str):
     username = username.lower().replace("@", "")
     length = len(username)
     vowels = sum(1 for c in username if c in "aeiouy")
@@ -343,7 +343,7 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     score = max(0, min(10, score))
     return score, "\n".join(reasons)
 
-async def get_client(client_name: str, message: types.Message = None) -> TelegramClient:
+async def get_client(client_name: str, message: types.Message = None):
     global clients
     if client_name in clients: return clients[client_name]
     if client_name not in all_accounts_data: return None
@@ -370,7 +370,7 @@ async def get_client(client_name: str, message: types.Message = None) -> Telegra
         except Exception as e: await message.answer(f"❌ Ошибка: {e}"); await client.disconnect(); return None
     else: await client.disconnect(); return None
 
-async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, str]:
+async def check_username_via_tg(username: str, client_name: str):
     global account_checks
     if account_checks.get(client_name, 0) >= SAFE_LIMIT: return False, f"🚨 Лимит безопасности аккаунта {client_name} исчерпан."
     tg_client = clients.get(client_name)
@@ -468,20 +468,23 @@ async def check_sub_callback(callback: types.CallbackQuery):
     await callback.message.answer("✅ <b>Подписка подтверждена!</b>", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
     await callback.answer()
 
-# --- ГЛАВНЫЕ КНОПКИ (С ЗАЩИТОЙ ОТ ПЕРЕХВАТА) ---
+# --- ГЛАВНЫЕ КНОПКИ (работают из любого состояния, сбрасывают его) ---
 
-@dp.message(F.text == "🚀 Сгенерировать", StateFilter(None))
+@dp.message(F.text == "🚀 Сгенерировать")
 async def generate_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
+    await state.clear()
     await m.answer("Выбери длину ников для генерации:", reply_markup=get_generate_keyboard(m.from_user.id))
 
-@dp.message(F.text == "👤 Профиль", StateFilter(None))
+@dp.message(F.text == "👤 Профиль")
 async def profile_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
+    await state.clear()
     user_id = m.from_user.id
     
     left = get_requests_left(user_id)
     limit = get_daily_limit(user_id)
+    left_display = "∞" if left == -1 else left
     
     status = "👑 VIP" if is_vip(user_id) else ("✅ Premium" if user_id in user_premium else "❌ Нет")
     if is_admin_mode(user_id): status = "🛠 Админ"
@@ -496,7 +499,7 @@ async def profile_menu(m: types.Message, state: FSMContext):
     await m.answer(
         f"👤 <b>Твой профиль:</b>\n\n"
         f"🆔 ID: <code>{user_id}</code>\n"
-        f"📊 Запросов: <b>{left}/{limit}</b>\n"
+        f"📊 Запросов: <b>{left_display}/{limit}</b>\n"
         f"📈 Дневной лимит: <b>{limit}/{limit}</b>\n"
         f"💎 Статус: <b>{status}</b>\n\n"
         f"— Приглашено рефералов 1 ур. - <b>{lvl1_count}</b>\n"
@@ -506,9 +509,10 @@ async def profile_menu(m: types.Message, state: FSMContext):
         reply_markup=builder.as_markup()
     )
 
-@dp.message(F.text == "🎁 Рефералы", StateFilter(None))
+@dp.message(F.text == "🎁 Рефералы")
 async def referrals_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
+    await state.clear()
     ref_link = f"https://t.me/{(await bot.get_me()).username}?start=ref_{m.from_user.id}"
     text = (
         f"🎁 <b>Реферальная система</b>\n\n"
@@ -522,11 +526,12 @@ async def referrals_menu(m: types.Message, state: FSMContext):
         f"<i>Реферал засчитывается только если он потратит лимит запросов.</i>\n\n"
         f"🔗 Твоя ссылка:\n<code>{ref_link}</code>"
     )
-    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+    await m.answer(text, parse_mode=ParseMode.HTML)
 
-@dp.message(F.text == "📸 TikTok Задания", StateFilter(None))
+@dp.message(F.text == "📸 TikTok Задания")
 async def tiktok_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
+    await state.clear()
     text = (
         "📸 <b>Задание: Реклама в TikTok</b>\n\n"
         "🎯 <b>Условие:</b> писать под видео <b>Генератор юзернеймов</b>\n\n"
@@ -551,23 +556,26 @@ async def tiktok_menu(m: types.Message, state: FSMContext):
     await m.answer(text, parse_mode=ParseMode.HTML)
     await state.set_state(ScreenshotState.waiting_for_screenshot)
 
-@dp.message(F.text == "⚡ Купить запросы", StateFilter(None))
+@dp.message(F.text == "⚡ Купить запросы")
 async def buy_requests_msg(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
+    await state.clear()
     await m.answer("⚡ <b>Пополнение запросов</b>", reply_markup=get_topup_keyboard(), parse_mode=ParseMode.HTML)
 
-@dp.message(F.text == "💎 Донат", StateFilter(None))
+@dp.message(F.text == "💎 Донат")
 async def donate_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
+    await state.clear()
     builder = InlineKeyboardBuilder()
     builder.button(text="✅ Купить Premium — 30 ⭐", callback_data="buy_premium")
     builder.button(text="👑 Купить VIP — 50 ⭐", callback_data="buy_vip")
     builder.adjust(1)
     await m.answer("💎 <b>Донат и Подписки</b>\n\nPremium (30⭐): 15 запросов + 5 букв.\nVIP (50⭐): 20 запросов + удача.", parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
 
-@dp.message(F.text == "⚖️ Оценка", StateFilter(None))
+@dp.message(F.text == "⚖️ Оценка")
 async def eval_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
+    await state.clear()
     await m.answer(MESSAGES.get("2", "Напиши ник для оценки."))
     await state.set_state(EvalState.waiting_for_username)
 
@@ -576,10 +584,6 @@ async def eval_menu(m: types.Message, state: FSMContext):
 @dp.message(EvalState.waiting_for_username, F.text)
 async def eval_process(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
-    # Защита от нажатия других кнопок во время состояния
-    if m.text in ["🚀 Сгенерировать", "⚖️ Оценка", "👤 Профиль", "🎁 Рефералы", "📸 TikTok Задания", "⚡ Купить запросы", "💎 Донат", "🛠 Админ-панель"]:
-        return await state.clear()
-        
     score, details = await evaluate_username(m.text)
     await m.answer(f"⚖️ <b>Оценка @{m.text}: {score}/10</b>\n\n{details}", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
     await state.clear()
@@ -640,6 +644,54 @@ async def enter_promo_cb(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer("🎁 Введи промокод (или /cancel):")
     await state.set_state(PromoState.waiting_for_code)
     await callback.answer()
+
+@dp.message(PromoState.waiting_for_code)
+async def promo_code_handler(m: types.Message, state: FSMContext):
+    # Админ — создание промокода
+    if is_admin_mode(m.from_user.id):
+        await state.update_data(code=m.text.strip().upper())
+        await m.answer("Сколько запросов дает?")
+        await state.set_state(PromoState.waiting_for_requests)
+        return
+    
+    # Пользователь — активация промокода
+    if is_banned(m.from_user.id):
+        await state.clear(); return
+    if m.text == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    code = m.text.strip().upper()
+    promo = PROMOCODES.get(code)
+    if not promo:
+        await state.clear()
+        return await m.answer("❌ Промокод не найден.", reply_markup=get_main_keyboard(m.from_user.id))
+    if m.from_user.id in promo.get("used_by", []):
+        await state.clear()
+        return await m.answer("❌ Уже использован.", reply_markup=get_main_keyboard(m.from_user.id))
+    if len(promo.get("used_by", [])) >= promo.get("activations", 0):
+        await state.clear()
+        return await m.answer("❌ Лимит исчерпан.", reply_markup=get_main_keyboard(m.from_user.id))
+    if promo.get("channels"):
+        not_subbed = []
+        for ch in promo["channels"]:
+            try:
+                member = await bot.get_chat_member(ch, m.from_user.id)
+                if member.status in [ChatMemberStatus.LEFT, ChatMemberStatus.KICKED]: not_subbed.append(ch)
+            except: not_subbed.append(ch)
+        if not_subbed:
+            builder = InlineKeyboardBuilder()
+            for ch in not_subbed: builder.button(text="📢 Подписаться", url=f"https://t.me/{ch.replace('-100', '')}")
+            builder.button(text="✅ Проверить", callback_data=f"check_promo_{code}")
+            builder.button(text="⏭️ Пропустить", callback_data=f"skip_promo_{code}")
+            builder.adjust(1)
+            await m.answer("⚠️ Подпишись:", reply_markup=builder.as_markup())
+            await state.clear()
+            return
+    promo.setdefault("used_by", []).append(m.from_user.id)
+    user_extra_requests[m.from_user.id] = user_extra_requests.get(m.from_user.id, 0) + promo["req"]
+    save_state()
+    await m.answer(f"🎉 Активирован! +{promo['req']} запросов.", reply_markup=get_main_keyboard(m.from_user.id))
+    await state.clear()
 
 async def process_tiktok_group(user_id: int, message: types.Message, state: FSMContext):
     data = tiktok_media_groups.pop(user_id, None)
@@ -809,9 +861,10 @@ async def balance_cmd(m: types.Message):
         await m.answer(f"❌ Ошибка получения баланса: {e}")
 
 # --- АДМИН-ПАНЕЛЬ ---
-@dp.message(F.text == "🛠 Админ-панель", StateFilter(None))
+@dp.message(F.text == "🛠 Админ-панель")
 async def show_admin_panel(m: types.Message, state: FSMContext):
     if not is_admin_mode(m.from_user.id): return
+    await state.clear()
     builder = InlineKeyboardBuilder()
     builder.button(text="⚙️ Приложение (аккаунты)", callback_data="adm_app")
     builder.button(text="📢 Рассылка", callback_data="adm_broadcast")
@@ -826,12 +879,10 @@ async def show_admin_panel(m: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "adm_create_promo")
 async def adm_create_promo(callback: types.CallbackQuery, state: FSMContext):
-    await callback.message.answer("Введи название промокода:"); await state.set_state(PromoState.waiting_for_code); await callback.answer()
-
-@dp.message(PromoState.waiting_for_code)
-async def adm_promo_code(m: types.Message, state: FSMContext):
-    if not is_admin_mode(m.from_user.id): return
-    await state.update_data(code=m.text.strip().upper()); await m.answer("Сколько запросов дает?"); await state.set_state(PromoState.waiting_for_requests)
+    if not is_admin(callback.from_user.id): return await callback.answer("❌", show_alert=True)
+    await callback.message.answer("Введи название промокода:")
+    await state.set_state(PromoState.waiting_for_code)
+    await callback.answer()
 
 @dp.message(PromoState.waiting_for_requests)
 async def adm_promo_req(m: types.Message, state: FSMContext):
@@ -852,31 +903,6 @@ async def adm_promo_channels(m: types.Message, state: FSMContext):
     channels = [] if m.text.lower() == "skip" else [int(c.strip()) for c in m.text.split(",")]
     PROMOCODES[data["code"]] = {"req": data["req"], "activations": data["act"], "used_by": [], "channels": channels}
     save_state(); await m.answer(f"✅ Промокод `{data['code']}` создан!", reply_markup=get_main_keyboard(m.from_user.id)); await state.clear()
-
-@dp.message(PromoState.waiting_for_code)
-async def promo_enter(m: types.Message, state: FSMContext):
-    if is_banned(m.from_user.id): return
-    if m.text == "/cancel": await state.clear(); return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
-    code = m.text.strip().upper(); promo = PROMOCODES.get(code)
-    if not promo: await state.clear(); return await m.answer("❌ Промокод не найден.", reply_markup=get_main_keyboard(m.from_user.id))
-    if m.from_user.id in promo.get("used_by", []): await state.clear(); return await m.answer("❌ Уже использован.", reply_markup=get_main_keyboard(m.from_user.id))
-    if len(promo.get("used_by", [])) >= promo.get("activations", 0): await state.clear(); return await m.answer("❌ Лимит исчерпан.", reply_markup=get_main_keyboard(m.from_user.id))
-    if promo.get("channels"):
-        not_subbed = []
-        for ch in promo["channels"]:
-            try:
-                member = await bot.get_chat_member(ch, m.from_user.id)
-                if member.status in [ChatMemberStatus.LEFT, ChatMemberStatus.KICKED]: not_subbed.append(ch)
-            except: not_subbed.append(ch)
-        if not_subbed:
-            builder = InlineKeyboardBuilder()
-            for ch in not_subbed: builder.button(text=f"📢 Подписаться", url=f"https://t.me/{ch.replace('-100', '')}")
-            builder.button(text="✅ Проверить", callback_data=f"check_promo_{code}")
-            builder.button(text="⏭️ Пропустить", callback_data=f"skip_promo_{code}")
-            builder.adjust(1); await m.answer("⚠️ Подпишись:", reply_markup=builder.as_markup()); await state.clear(); return
-    promo.setdefault("used_by", []).append(m.from_user.id)
-    user_extra_requests[m.from_user.id] = user_extra_requests.get(m.from_user.id, 0) + promo["req"]; save_state()
-    await m.answer(f"🎉 Активирован! +{promo['req']} запросов.", reply_markup=get_main_keyboard(m.from_user.id)); await state.clear()
 
 @dp.callback_query(F.data.startswith("check_promo_"))
 async def promo_check(callback: types.CallbackQuery):
@@ -929,10 +955,12 @@ async def adm_ban_menu(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "adm_ban_user")
 async def adm_ban_start(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id): return
     await callback.message.answer("Введи ID:"); await state.set_state(BanState.waiting_for_ban_id); await callback.answer()
 
 @dp.message(BanState.waiting_for_ban_id)
 async def adm_ban_process(m: types.Message, state: FSMContext):
+    if not is_admin(m.from_user.id): return
     try:
         BANNED_USERS.add(int(m.text.strip())); save_state()
         await m.answer("✅ Забанен.", reply_markup=get_main_keyboard(m.from_user.id))
@@ -941,10 +969,12 @@ async def adm_ban_process(m: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "adm_unban_user")
 async def adm_unban_start(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id): return
     await callback.message.answer("Введи ID:"); await state.set_state(UnbanState.waiting_for_unban_id); await callback.answer()
 
 @dp.message(UnbanState.waiting_for_unban_id)
 async def adm_unban_process(m: types.Message, state: FSMContext):
+    if not is_admin(m.from_user.id): return
     try:
         tid = int(m.text.strip())
         if tid in BANNED_USERS: BANNED_USERS.remove(tid); save_state(); await m.answer("✅ Разбанен.", reply_markup=get_main_keyboard(m.from_user.id))
@@ -969,10 +999,12 @@ async def adm_stats(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "adm_broadcast")
 async def adm_broadcast_start(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id): return
     await callback.message.answer("📢 Отправь текст:"); await state.set_state(BroadcastState.waiting_for_message); await callback.answer()
 
 @dp.message(BroadcastState.waiting_for_message)
 async def adm_broadcast_send(m: types.Message, state: FSMContext):
+    if not is_admin(m.from_user.id): return
     await state.clear(); status = await m.answer("⏳ Рассылка..."); s, f = 0, 0
     for uid in all_users:
         if is_banned(uid): continue
@@ -984,7 +1016,7 @@ async def adm_broadcast_send(m: types.Message, state: FSMContext):
 async def adm_toggle_fake(callback: types.CallbackQuery):
     if callback.from_user.id in admin_test_mode: admin_test_mode.remove(callback.from_user.id)
     else: admin_test_mode.add(callback.from_user.id)
-    await show_admin_panel(callback.message, None); await callback.answer("ОК")
+    await callback.answer("ОК")
 
 @dp.callback_query(F.data == "adm_app")
 async def adm_app(callback: types.CallbackQuery):
@@ -999,12 +1031,15 @@ async def set_app_callback(callback: types.CallbackQuery):
     app_name = callback.data.replace("set_app_", ""); user_selected_app[callback.from_user.id] = app_name
     await callback.message.edit_text(f"✅ Выбран {app_name}")
 
+# --- FALLBACK: бот никогда не молчит ---
+@dp.message()
+async def fallback(m: types.Message):
+    if is_banned(m.from_user.id): return
+    await m.answer("Используй кнопки меню 👇", reply_markup=get_main_keyboard(m.from_user.id))
+
 async def main():
     print("Запуск Spookyelite...")
     load_state()
-    dp.message.register(start, Command("start"))
-    dp.message.register(offadv_command, Command("offadv"))
-    dp.message.register(balance_cmd, Command("balance"))
     print("Бот запущен!")
     await dp.start_polling(bot)
 
