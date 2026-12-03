@@ -474,16 +474,16 @@ async def check_sub_callback(callback: types.CallbackQuery):
     await callback.message.answer("✅ <b>Подписка подтверждена!</b>", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
     await callback.answer()
 
-# --- ГЛАВНЫЕ КНОПКИ (С ЗАЩИТОЙ ОТ ПЕРЕХВАТА) ---
+# --- ГЛАВНЫЕ КНОПКИ ---
 
-@dp.message(F.text == "🚀 Сгенерировать", StateFilter("*", ~ScreenshotState.waiting_for_screenshot))
+@dp.message(F.text == "🚀 Сгенерировать")
 async def generate_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     await state.clear()
     await m.answer("Выбери длину ников для генерации:", reply_markup=get_generate_keyboard(m.from_user.id))
 
 # ИСПРАВЛЕННАЯ ФУНКЦИЯ ПРОФИЛЯ
-@dp.message(F.text == "👤 Профиль", StateFilter("*", ~ScreenshotState.waiting_for_screenshot))
+@dp.message(F.text == "👤 Профиль")
 async def profile_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id):
         return
@@ -548,7 +548,7 @@ async def profile_menu(m: types.Message, state: FSMContext):
         reply_markup=builder.as_markup()
     )
 
-@dp.message(F.text == "🎁 Рефералы", StateFilter("*", ~ScreenshotState.waiting_for_screenshot))
+@dp.message(F.text == "🎁 Рефералы")
 async def referrals_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     await state.clear()
@@ -567,7 +567,7 @@ async def referrals_menu(m: types.Message, state: FSMContext):
     )
     await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
 
-@dp.message(F.text == "📸 TikTok Задания", StateFilter("*", ~ScreenshotState.waiting_for_screenshot))
+@dp.message(F.text == "📸 TikTok Задания")
 async def tiktok_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     text = (
@@ -600,44 +600,19 @@ async def tiktok_menu(m: types.Message, state: FSMContext):
     await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
     await state.set_state(ScreenshotState.waiting_for_screenshot)
 
-@dp.message(ScreenshotState.waiting_for_screenshot, F.text)
-async def tiktok_text_navigation(m: types.Message, state: FSMContext):
+@dp.message(ScreenshotState.waiting_for_screenshot, Command("cancel"))
+async def tiktok_cancel(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
-    text = m.text.strip()
-    if text == "/cancel":
-        await state.clear()
-        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
-    if text == "🚀 Сгенерировать":
-        await state.clear()
-        return await generate_menu(m, state)
-    if text == "⚖️ Оценка":
-        await state.clear()
-        return await eval_menu(m, state)
-    if text == "👤 Профиль":
-        await state.clear()
-        return await profile_menu(m, state)
-    if text == "🎁 Рефералы":
-        await state.clear()
-        return await referrals_menu(m, state)
-    if text == "📸 TikTok Задания":
-        return await tiktok_menu(m, state)
-    if text == "⚡ Купить запросы":
-        await state.clear()
-        return await buy_requests_msg(m, state)
-    if text == "💎 Донат":
-        await state.clear()
-        return await donate_menu(m, state)
-    if text == "🛠 Админ-панель":
-        await state.clear()
-        return await show_admin_panel(m, state)
+    await state.clear()
+    await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
 
-@dp.message(F.text == "⚡ Купить запросы", StateFilter("*", ~ScreenshotState.waiting_for_screenshot))
+@dp.message(F.text == "⚡ Купить запросы")
 async def buy_requests_msg(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     await state.clear()
     await m.answer("⚡ <b>Пополнение запросов</b>", reply_markup=get_topup_keyboard(), parse_mode=ParseMode.HTML)
 
-@dp.message(F.text == "💎 Донат", StateFilter("*", ~ScreenshotState.waiting_for_screenshot))
+@dp.message(F.text == "💎 Донат")
 async def donate_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     await state.clear()
@@ -647,7 +622,7 @@ async def donate_menu(m: types.Message, state: FSMContext):
     builder.adjust(1)
     await m.answer("💎 <b>Донат и Подписки</b>\n\nPremium (30⭐): 15 запросов + 5 букв.\nVIP (50⭐): 20 запросов + удача.", parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
 
-@dp.message(F.text == "⚖️ Оценка", StateFilter("*", ~ScreenshotState.waiting_for_screenshot))
+@dp.message(F.text == "⚖️ Оценка")
 async def eval_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     await state.clear()
@@ -892,7 +867,7 @@ async def balance_cmd(m: types.Message):
         await m.answer(f"❌ Ошибка получения баланса: {e}")
 
 # --- АДМИН-ПАНЕЛЬ ---
-@dp.message(F.text == "🛠 Админ-панель", StateFilter("*", ~ScreenshotState.waiting_for_screenshot))
+@dp.message(F.text == "🛠 Админ-панель")
 async def show_admin_panel(m: types.Message, state: FSMContext):
     if not is_admin_mode(m.from_user.id): return
     if state is not None:
