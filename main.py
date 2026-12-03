@@ -319,35 +319,141 @@ def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admi
     return result
 
 async def evaluate_username(username: str) -> tuple[int, str]:
-    username = username.lower().replace("@", "")
+    username = username.lower().replace("@", "").strip()
     length = len(username)
     vowels = sum(1 for c in username if c in "aeiouy")
     digits = sum(1 for c in username if c.isdigit())
-    score = 5
+    score = 4
     reasons = []
 
-    if any(c in username for c in "xzjq"): 
-        score -= 3; reasons.append("❌ Мусорные буквы")
-    if re.search(r'(durov|telegram|tiktok|google|apple|microsoft|brand|store|shop|market|tech|soft|dev|admin|moder|support|help)', username):
-        score -= 4; reasons.append("❌ Бренд/Личность/Оскорбление")
+    if re.search(r'(scam|fraud|porno|porn|sex|nazi|hitler|drugs|meth|cocaine)', username):
+        score -= 5; reasons.append("❌ Запрещённая тематика")
 
-    if length == 5: score += 3; reasons.append("✅ Идеальная длина")
-    elif length in (6, 7): score += 1; reasons.append("✅ Хорошая длина")
-    elif length <= 9: score += 0
-    else: score -= 2; reasons.append("⚠️ Слишком длинный")
+    famous_or_brand = re.search(
+        r'(durov|telegram|tiktok|google|apple|microsoft|ton|crypto|bitcoin|btc|eth|nft|'
+        r'elite|spooky|king|queen|boss|lord|god|angel|demon|dark|night|shadow|ghost|wolf|'
+        r'fox|bear|lion|tiger|dragon|star|moon|sun|sky|fire|ice|gold|silver|diamond|vip|'
+        r'pro|top|best|rich|cash|money|bank|pay|coin|wallet|market|shop|store|game|play|'
+        r'music|art|film|news|club|team|gang|clan|squad|alex|ivan|max|mark|elon|musk|pavel)',
+        username
+    )
+    if famous_or_brand:
+        score += 3; reasons.append("🔥 Узнаваемое слово / бренд / имя")
 
-    if vowels == 0: score -= 5; reasons.append("❌ Нет гласных")
-    elif vowels == 1: score -= 2; reasons.append("⚠️ 1 гласная")
-    elif vowels >= 3: score += 1; reasons.append("✅ Читаемость")
+    if length <= 4:
+        score += 4; reasons.append("✅ Ультра-короткий ник")
+    elif length == 5:
+        score += 3; reasons.append("✅ Идеальная длина")
+    elif length in (6, 7):
+        score += 2; reasons.append("✅ Хорошая длина")
+    elif length <= 9:
+        score += 0
+    else:
+        score -= 2; reasons.append("⚠️ Слишком длинный")
 
-    if digits > 0: score -= 3; reasons.append("❌ Есть цифры")
-    if re.search(r'(.)\1{2,}', username): score -= 2; reasons.append("⚠️ Повторы")
-    if re.search(r'[bcdfghjklmnpqrstvwxz]{4,}', username): score -= 3; reasons.append("❌ Скопление согласных")
+    if vowels == 0:
+        score -= 4; reasons.append("❌ Нет гласных")
+    elif vowels == 1 and length > 4:
+        score -= 1; reasons.append("⚠️ Мало гласных")
+    elif vowels >= 2:
+        score += 1; reasons.append("✅ Хорошо читается")
 
-    if username.isalpha(): score += 1
+    # Проверка чередования согласных и гласных (произносимость)
+    alternations = 0
+    for i in range(len(username) - 1):
+        c1_v = username[i] in "aeiouy"
+        c2_v = username[i + 1] in "aeiouy"
+        if username[i].isalpha() and username[i + 1].isalpha() and c1_v != c2_v:
+            alternations += 1
+    if length >= 4 and alternations >= length - 2:
+        score += 2; reasons.append("✅ Плавное звучание")
 
-    score = max(0, min(10, score))
+    if any(c in username for c in "xzjq"):
+        score -= 1; reasons.append("⚠️ Редкие буквы (x/z/j/q)")
+
+    if digits > 0:
+        score -= 3; reasons.append("❌ Есть цифры")
+    if "_" in username:
+        score -= 2; reasons.append("⚠️ Есть нижнее подчёркивание")
+    if re.search(r'(.)\1{2,}', username):
+        score -= 2; reasons.append("⚠️ Повторы букв")
+    if re.search(r'[bcdfghjklmnpqrstvwxz]{4,}', username):
+        score -= 3; reasons.append("❌ Скопление согласных")
+
+    if username.isalpha():
+        score += 1
+
+    score = max(1, min(10, score))
     return score, "\n".join(reasons)
+
+async def search_fragment_similar(username: str) -> str:
+    clean = re.sub(r'[^a-zA-Z0-9_]', '', username.lower().replace("@", "").strip())
+    if not clean:
+        return ""
+
+    queries = [clean]
+    if len(clean) >= 5:
+        queries.append(clean[:-1])
+    if len(clean) >= 6:
+        queries.append(clean[:-2])
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+
+    found_items = {}
+    try:
+        timeout = aiohttp.ClientTimeout(total=8)
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            for q in queries:
+                if len(found_items) >= 5:
+                    break
+                for url in (
+                    f"https://fragment.com/?query={quote(q)}&filter=sale",
+                    f"https://fragment.com/?query={quote(q)}",
+                ):
+                    try:
+                        async with session.get(url) as resp:
+                            if resp.status != 200:
+                                continue
+                            html = await resp.text()
+                    except Exception:
+                        continue
+
+                    rows = re.findall(r'<tr[^>]*class="[^"]*tm-row-selectable[^"]*"[^>]*>(.*?)</tr>', html, re.S)
+                    for row in rows:
+                        u_match = re.search(r'href="/username/([a-zA-Z0-9_]+)"', row)
+                        if not u_match:
+                            continue
+                        found_nick = u_match.group(1).lower()
+                        if found_nick in found_items:
+                            continue
+
+                        price_match = re.search(r'class="[^"]*table-cell-value[^"]*tm-value[^"]*icon-ton[^"]*"[^>]*>\s*([^<]+)', row)
+                        if not price_match:
+                            price_match = re.search(r'icon-ton[^>]*>\s*([0-9,\.]+)', row)
+                        status_match = re.search(r'class="[^"]*tm-status-[a-z]+[^"]*"[^>]*>\s*([^<]+)', row)
+
+                        price = price_match.group(1).strip() if price_match else "—"
+                        status = status_match.group(1).strip() if status_match else ""
+                        found_items[found_nick] = (price, status)
+                        if len(found_items) >= 5:
+                            break
+                    if len(found_items) >= 5:
+                        break
+    except Exception:
+        return "\n\n💎 <b>Fragment:</b> не удалось получить данные."
+
+    if not found_items:
+        return "\n\n💎 <b>Похожие на Fragment:</b> активных лотов не найдено."
+
+    lines = ["\n\n💎 <b>Похожие на Fragment:</b>"]
+    for nick, (price, status) in list(found_items.items())[:5]:
+        price_str = f"<b>{price} TON</b>" if price != "—" else "нет цены"
+        status_str = f" ({status})" if status else ""
+        lines.append(f"• <code>@{nick}</code> — {price_str}{status_str}")
+    return "\n".join(lines)
 
 async def get_client(client_name: str, message: types.Message = None) -> TelegramClient:
     global clients
@@ -626,7 +732,7 @@ async def donate_menu(m: types.Message, state: FSMContext):
 async def eval_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     await state.clear()
-    await m.answer(MESSAGES.get("2", "Напиши ник для оценки."))
+    await m.answer(MESSAGES.get("2", "Напиши ник для оценки."), parse_mode=ParseMode.HTML)
     await state.set_state(EvalState.waiting_for_username)
 
 # --- ОСТАЛЬНЫЕ ХЕНДЛЕРЫ ---
@@ -637,8 +743,14 @@ async def eval_process(m: types.Message, state: FSMContext):
     if m.text in MAIN_MENU_BUTTONS:
         return await state.clear()
         
-    score, details = await evaluate_username(m.text)
-    await m.answer(f"⚖️ <b>Оценка @{m.text}: {score}/10</b>\n\n{details}", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+    clean_nick = m.text.strip().lstrip("@")
+    score, details = await evaluate_username(clean_nick)
+    fragment_info = await search_fragment_similar(clean_nick)
+    await m.answer(
+        f"⚖️ <b>Оценка @{clean_nick}: {score}/10</b>\n\n{details}{fragment_info}",
+        parse_mode=ParseMode.HTML,
+        reply_markup=get_main_keyboard(m.from_user.id)
+    )
     await state.clear()
 
 @dp.callback_query(F.data.startswith("len_"))
