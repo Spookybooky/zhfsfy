@@ -1,4 +1,5 @@
 import asyncio
+import io
 import re
 import random
 import sys
@@ -14,11 +15,17 @@ from urllib.parse import quote
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command, StateFilter
 from aiogram.enums import ParseMode, ChatMemberStatus
-from aiogram.types import KeyboardButton, LabeledPrice, InputMediaPhoto
+from aiogram.types import KeyboardButton, LabeledPrice, InputMediaPhoto, BufferedInputFile
 from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramBadRequest
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    PIL_AVAILABLE = True
+except ImportError:
+    PIL_AVAILABLE = False
 
 # Подмена библиотеки шифрования для Telethon
 sys.modules['cryptg'] = cipheron
@@ -263,6 +270,12 @@ def get_main_keyboard(user_id: int):
     if is_admin_mode(user_id): builder.row(KeyboardButton(text="🛠 Админ-панель"))
     return builder.as_markup(resize_keyboard=True)
 
+def get_eval_again_keyboard():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🔄 Оценить ещё", callback_data="eval_again")
+    builder.adjust(1)
+    return builder.as_markup()
+
 def get_generate_keyboard(user_id: int):
     builder = InlineKeyboardBuilder()
     builder.button(text="5 букв ✅" if is_premium(user_id) else "5 букв 🔒", callback_data="len_5")
@@ -318,6 +331,71 @@ def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admi
         if nick not in seen: seen.add(nick); result.append(nick)
     return result
 
+BRAND_PATTERN = re.compile(
+    r'(durov|telegram|tiktok|google|apple|microsoft|ton|crypto|bitcoin|btc|eth|nft|'
+    r'elite|spooky|king|queen|boss|lord|god|angel|demon|dark|night|shadow|ghost|wolf|'
+    r'fox|bear|lion|tiger|dragon|star|moon|sun|sky|fire|ice|gold|silver|diamond|vip|'
+    r'pro|top|best|rich|cash|money|bank|pay|coin|wallet|market|shop|store|game|play|'
+    r'music|art|film|news|club|team|gang|clan|squad|alex|ivan|max|mark|elon|musk|pavel)'
+)
+
+def estimate_ton_price(username: str, score: int) -> str:
+    clean = username.lower().replace("@", "").strip()
+    length = max(1, len(clean))
+    vowels = sum(1 for c in clean if c in "aeiouy")
+    consonants = sum(1 for c in clean if c in "bcdfghjklmnpqrstvwxz")
+    digits = sum(1 for c in clean if c.isdigit())
+
+    # База от длины
+    if length <= 3:
+        price = 450.0
+    elif length == 4:
+        price = 180.0
+    elif length == 5:
+        price = 75.0
+    elif length in (6, 7):
+        price = 25.0
+    elif length <= 9:
+        price = 8.0
+    else:
+        price = 3.0
+
+    # Бренд / узнаваемость
+    if BRAND_PATTERN.search(clean):
+        price *= 2.4
+
+    # Читаемость и произносимость
+    readability_ratio = vowels / length
+    if 0.25 <= readability_ratio <= 0.65 and vowels >= 1:
+        price *= 1.35
+    elif vowels == 0 and length > 3:
+        price *= 0.45
+
+    alternations = sum(
+        1 for i in range(length - 1)
+        if clean[i].isalpha() and clean[i + 1].isalpha()
+        and ((clean[i] in "aeiouy") != (clean[i + 1] in "aeiouy"))
+    )
+    if length >= 4 and alternations >= length - 2:
+        price *= 1.3
+
+    # Итоговый балл
+    price *= (0.55 + score * 0.1)
+
+    # Штрафы за цифры и символы
+    if digits > 0:
+        price *= max(0.2, 0.75 ** digits)
+    if "_" in clean:
+        price *= 0.65
+    if consonants > length * 0.8 and length > 4:
+        price *= 0.6
+
+    if price >= 100:
+        return f"{round(price):,}".replace(",", " ")
+    if price >= 10:
+        return f"{price:.1f}"
+    return f"{price:.2f}"
+
 async def evaluate_username(username: str) -> tuple[int, str]:
     username = username.lower().replace("@", "").strip()
     length = len(username)
@@ -329,15 +407,7 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     if re.search(r'(scam|fraud|porno|porn|sex|nazi|hitler|drugs|meth|cocaine)', username):
         score -= 5; reasons.append("❌ Запрещённая тематика")
 
-    famous_or_brand = re.search(
-        r'(durov|telegram|tiktok|google|apple|microsoft|ton|crypto|bitcoin|btc|eth|nft|'
-        r'elite|spooky|king|queen|boss|lord|god|angel|demon|dark|night|shadow|ghost|wolf|'
-        r'fox|bear|lion|tiger|dragon|star|moon|sun|sky|fire|ice|gold|silver|diamond|vip|'
-        r'pro|top|best|rich|cash|money|bank|pay|coin|wallet|market|shop|store|game|play|'
-        r'music|art|film|news|club|team|gang|clan|squad|alex|ivan|max|mark|elon|musk|pavel)',
-        username
-    )
-    if famous_or_brand:
+    if BRAND_PATTERN.search(username):
         score += 3; reasons.append("🔥 Узнаваемое слово / бренд / имя")
 
     if length <= 4:
@@ -358,7 +428,6 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     elif vowels >= 2:
         score += 1; reasons.append("✅ Хорошо читается")
 
-    # Проверка чередования согласных и гласных (произносимость)
     alternations = 0
     for i in range(len(username) - 1):
         c1_v = username[i] in "aeiouy"
@@ -385,6 +454,49 @@ async def evaluate_username(username: str) -> tuple[int, str]:
 
     score = max(1, min(10, score))
     return score, "\n".join(reasons)
+
+def build_eval_card_image(username: str, score: int, ton_price: str) -> bytes | None:
+    if not PIL_AVAILABLE:
+        return None
+    try:
+        w, h = 1000, 520
+        img = Image.new("RGB", (w, h), (16, 18, 27))
+        draw = ImageDraw.Draw(img)
+
+        # Акцентные полосы и рамка
+        draw.rectangle([24, 24, w - 24, h - 24], outline=(67, 97, 238), width=3)
+        draw.rectangle([24, 24, w - 24, 92], fill=(28, 33, 51))
+
+        font_header = ImageFont.load_default()
+        font_title = ImageFont.load_default()
+        font_stat = ImageFont.load_default()
+        for font_path in (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        ):
+            if os.path.exists(font_path):
+                font_header = ImageFont.truetype(font_path, 28)
+                font_title = ImageFont.truetype(font_path, 64)
+                font_stat = ImageFont.truetype(font_path, 38)
+                break
+
+        draw.text((54, 42), "SPOOKYELITE  •  USERNAME EVALUATION", fill=(142, 160, 255), font=font_header)
+        draw.text((54, 135), f"@{username}", fill=(255, 255, 255), font=font_title)
+
+        score_color = (74, 222, 128) if score >= 7 else ((250, 204, 21) if score >= 4 else (248, 113, 113))
+        draw.rounded_rectangle([54, 255, 470, 445], radius=18, fill=(24, 29, 46), outline=(52, 62, 95), width=2)
+        draw.text((82, 282), "SCORE", fill=(156, 163, 175), font=font_header)
+        draw.text((82, 335), f"{score} / 10", fill=score_color, font=font_stat)
+
+        draw.rounded_rectangle([510, 255, 946, 445], radius=18, fill=(24, 29, 46), outline=(52, 62, 95), width=2)
+        draw.text((538, 282), "EST. VALUE", fill=(156, 163, 175), font=font_header)
+        draw.text((538, 335), f"{ton_price} TON", fill=(56, 189, 248), font=font_stat)
+
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:
+        return None
 
 async def search_fragment_similar(username: str) -> str:
     clean = re.sub(r'[^a-zA-Z0-9_]', '', username.lower().replace("@", "").strip())
@@ -530,7 +642,8 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
             for res in free_results:
                 nick = res.split("@")[1].split(" ")[0]
                 score, details = await evaluate_username(nick)
-                final_msg += f"⭐ <b>@{nick}</b> — Оценка: {score}/10\n<i>{details}</i>\n\n"
+                ton_price = estimate_ton_price(nick, score)
+                final_msg += f"⭐ <b>@{nick}</b> — Оценка: {score}/10 (~{ton_price} TON)\n<i>{details}</i>\n\n"
         final_msg += f"\n📋 <b>Лог:</b>\n" + "\n".join(all_results)
         for j in range(0, len(final_msg), 4000):
             try: await message.answer(final_msg[j:j+4000], parse_mode=ParseMode.HTML)
@@ -542,7 +655,8 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
             for res in free_results:
                 nick = res.split("@")[1].split(" ")[0]
                 score, _ = await evaluate_username(nick)
-                final_msg += f"👤 <b>@{nick}</b>\n📈 Ценность: <b>{score}/10</b>\n\n"
+                ton_price = estimate_ton_price(nick, score)
+                final_msg += f"👤 <b>@{nick}</b>\n📈 Ценность: <b>{score}/10</b> (~{ton_price} TON)\n\n"
         for j in range(0, len(final_msg), 4000): await message.answer(final_msg[j:j+4000], parse_mode=ParseMode.HTML)
 
 @dp.message(Command("start"))
@@ -735,6 +849,13 @@ async def eval_menu(m: types.Message, state: FSMContext):
     await m.answer(MESSAGES.get("2", "Напиши ник для оценки."), parse_mode=ParseMode.HTML)
     await state.set_state(EvalState.waiting_for_username)
 
+@dp.callback_query(F.data == "eval_again")
+async def eval_again_callback(callback: types.CallbackQuery, state: FSMContext):
+    if is_banned(callback.from_user.id): return
+    await callback.message.answer(MESSAGES.get("2", "Напиши ник для оценки."), parse_mode=ParseMode.HTML)
+    await state.set_state(EvalState.waiting_for_username)
+    await callback.answer()
+
 # --- ОСТАЛЬНЫЕ ХЕНДЛЕРЫ ---
 
 @dp.message(EvalState.waiting_for_username, F.text)
@@ -742,15 +863,35 @@ async def eval_process(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     if m.text in MAIN_MENU_BUTTONS:
         return await state.clear()
-        
+    if m.text.strip() == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+
     clean_nick = m.text.strip().lstrip("@")
     score, details = await evaluate_username(clean_nick)
+    ton_price = estimate_ton_price(clean_nick, score)
     fragment_info = await search_fragment_similar(clean_nick)
-    await m.answer(
-        f"⚖️ <b>Оценка @{clean_nick}: {score}/10</b>\n\n{details}{fragment_info}",
-        parse_mode=ParseMode.HTML,
-        reply_markup=get_main_keyboard(m.from_user.id)
+    caption = (
+        f"⚖️ <b>Оценка @{clean_nick}: {score}/10</b>\n"
+        f"💰 Примерная цена: <b>~{ton_price} TON</b>\n\n"
+        f"{details}{fragment_info}"
     )
+
+    card_bytes = build_eval_card_image(clean_nick, score, ton_price)
+    if card_bytes:
+        photo = BufferedInputFile(card_bytes, filename=f"{clean_nick}_eval.png")
+        await m.answer_photo(
+            photo,
+            caption=caption[:1024],
+            parse_mode=ParseMode.HTML,
+            reply_markup=get_eval_again_keyboard()
+        )
+    else:
+        await m.answer(
+            caption,
+            parse_mode=ParseMode.HTML,
+            reply_markup=get_eval_again_keyboard()
+        )
     await state.clear()
 
 @dp.callback_query(F.data.startswith("len_"))
