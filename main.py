@@ -19,6 +19,7 @@ from aiogram.types import KeyboardButton, LabeledPrice, InputMediaPhoto, Buffere
 from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.base import StorageKey
 from aiogram.exceptions import TelegramBadRequest
 
 try:
@@ -40,6 +41,8 @@ dp = Dispatcher()
 # --- Глобальные хранилища ---
 clients = {}
 pending_login_clients = {}
+pending_tiktok_approve = {}
+registered_accounts = set()
 user_selected_app = {}
 user_prompts = {}
 user_counts = {}
@@ -143,8 +146,39 @@ class TikTokApproveState(StatesGroup): waiting_for_req_amount = State()
 class EditMsgState(StatesGroup): waiting_for_text = State()
 class EvalState(StatesGroup): waiting_for_username = State()
 
+def get_session_base_path(acc_name: str) -> str:
+    return os.path.join("/data", "main_belarus_1_session" if acc_name == "main" else f"session_{acc_name}")
+
+def _encode_sessions_b64() -> dict:
+    encoded = {}
+    for acc_name in all_accounts_data:
+        session_file = f"{get_session_base_path(acc_name)}.session"
+        if os.path.exists(session_file):
+            try:
+                with open(session_file, "rb") as f:
+                    encoded[acc_name] = base64.b64encode(f.read()).decode("utf-8")
+            except Exception:
+                pass
+    return encoded
+
+def _restore_sessions_b64(encoded: dict):
+    if not isinstance(encoded, dict):
+        return
+    os.makedirs("/data", exist_ok=True)
+    for acc_name, b64_str in encoded.items():
+        if not b64_str:
+            continue
+        session_file = f"{get_session_base_path(acc_name)}.session"
+        if not os.path.exists(session_file):
+            try:
+                with open(session_file, "wb") as f:
+                    f.write(base64.b64decode(b64_str.encode("utf-8")))
+                registered_accounts.add(acc_name)
+            except Exception as e:
+                print(f"[!] Не удалось восстановить сессию {acc_name}: {e}")
+
 def _apply_state(data):
-    global user_premium, user_vip, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, user_referrals_lvl2, all_users, stats, account_checks, pending_referrals, BANNED_USERS, PROMOCODES, MESSAGES, MESSAGES_PHOTOS, user_referral_stats
+    global user_premium, user_vip, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, user_referrals_lvl2, all_users, stats, account_checks, pending_referrals, BANNED_USERS, PROMOCODES, MESSAGES, MESSAGES_PHOTOS, user_referral_stats, registered_accounts
     user_premium = set(data.get("premium", []))
     user_vip = set(data.get("vip", []))
     user_extra_requests = {int(k): v for k, v in data.get("extra", {}).items()}
@@ -164,6 +198,8 @@ def _apply_state(data):
     if "promocodes" in data: PROMOCODES = data["promocodes"]
     if "messages" in data: MESSAGES.update(data["messages"])
     if "messages_photos" in data: MESSAGES_PHOTOS.update(data["messages_photos"])
+    if "registered_accounts" in data: registered_accounts = set(data["registered_accounts"])
+    if "sessions_b64" in data: _restore_sessions_b64(data["sessions_b64"])
 
 def load_state():
     os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
@@ -181,6 +217,7 @@ def load_state():
 
 def save_state():
     try:
+        os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
         data = {
             "premium": list(user_premium), "vip": list(user_vip),
             "extra": {str(k): v for k, v in user_extra_requests.items()},
@@ -194,10 +231,32 @@ def save_state():
             "pending_referrals": {str(k): v for k, v in pending_referrals.items()},
             "all_users": list(all_users), "stats": stats, "checks": account_checks,
             "banned": list(BANNED_USERS), "promocodes": PROMOCODES,
-            "messages": MESSAGES, "messages_photos": MESSAGES_PHOTOS
+            "messages": MESSAGES, "messages_photos": MESSAGES_PHOTOS,
+            "registered_accounts": list(registered_accounts),
+            "sessions_b64": _encode_sessions_b64()
         }
         with open(DATA_FILE, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e: print(f"[!] Ошибка сохранения: {e}")
+
+def export_state_b64() -> str:
+    data = {
+        "premium": list(user_premium), "vip": list(user_vip),
+        "extra": {str(k): v for k, v in user_extra_requests.items()},
+        "daily": {str(k): v for k, v in user_daily_usage.items()},
+        "prompts": {str(k): v for k, v in user_prompts.items()},
+        "settings": {str(k): v for k, v in user_settings.items()},
+        "referrals": {str(k): v for k, v in user_referrals.items()},
+        "referred_by": {str(k): v for k, v in referred_by.items()},
+        "referrals_lvl2": {str(k): v for k, v in user_referrals_lvl2.items()},
+        "referral_stats": {str(k): v for k, v in user_referral_stats.items()},
+        "pending_referrals": {str(k): v for k, v in pending_referrals.items()},
+        "all_users": list(all_users), "stats": stats, "checks": account_checks,
+        "banned": list(BANNED_USERS), "promocodes": PROMOCODES,
+        "messages": MESSAGES, "messages_photos": MESSAGES_PHOTOS,
+        "registered_accounts": list(registered_accounts),
+        "sessions_b64": _encode_sessions_b64()
+    }
+    return base64.b64encode(json.dumps(data, ensure_ascii=False).encode("utf-8")).decode("utf-8")
 
 def calc_stars_for_requests(requests: int) -> int:
     if requests <= 0: return 0
@@ -351,7 +410,6 @@ def estimate_gram_price(username: str, score: int) -> str:
     consonants = sum(1 for c in clean if c in "bcdfghjklmnpqrstvwxz")
     digits = sum(1 for c in clean if c.isdigit())
 
-    # Жёсткая реалистичная оценка в GRAM (без завышения за обычные ники)
     if length == 5:
         price = 18.0
     elif length in (6, 7):
@@ -567,6 +625,9 @@ async def get_client(client_name: str, message: types.Message = None, allow_qr: 
             if not existing.is_connected():
                 await asyncio.wait_for(existing.connect(), timeout=8)
             if await asyncio.wait_for(existing.is_user_authorized(), timeout=8):
+                if client_name not in registered_accounts:
+                    registered_accounts.add(client_name)
+                    save_state()
                 return existing
         except Exception:
             clients.pop(client_name, None)
@@ -577,15 +638,17 @@ async def get_client(client_name: str, message: types.Message = None, allow_qr: 
     api_id = data.get("API_ID")
     api_hash = data.get("API_HASH")
     if not api_id or not api_hash:
-        print(f"[!] Пропуск {client_name}: не заданы API_ID или API_HASH")
         return None
 
-    session_path = os.path.join("/data", "main_belarus_1_session" if client_name == "main" else f"session_{client_name}")
+    session_path = get_session_base_path(client_name)
     client = TelegramClient(session_path, api_id, api_hash)
     try:
         await asyncio.wait_for(client.connect(), timeout=10)
         if await asyncio.wait_for(client.is_user_authorized(), timeout=10):
             clients[client_name] = client
+            if client_name not in registered_accounts:
+                registered_accounts.add(client_name)
+                save_state()
             return client
     except Exception:
         try:
@@ -608,6 +671,8 @@ async def get_client(client_name: str, message: types.Message = None, allow_qr: 
             try:
                 await asyncio.wait_for(qr_login.wait(), timeout=60)
                 clients[client_name] = client
+                registered_accounts.add(client_name)
+                save_state()
                 return client
             except asyncio.TimeoutError:
                 await message.answer("⏰ Время вышло.")
@@ -621,13 +686,32 @@ async def get_client(client_name: str, message: types.Message = None, allow_qr: 
                 pass
             return None
     else:
-        if message and user_id and not is_admin_mode(user_id):
-            await message.answer("Данный сервис не доступен, пожалуйста подождите", reply_markup=get_main_keyboard(user_id))
         try:
             await client.disconnect()
         except Exception:
             pass
         return None
+
+async def resolve_working_client(preferred_acc: str = None) -> str | None:
+    available_accounts = [name for name in all_accounts_data.keys() if account_checks.get(name, 0) < SAFE_LIMIT]
+    if not available_accounts:
+        return None
+
+    ordered = []
+    if preferred_acc and preferred_acc in available_accounts:
+        ordered.append(preferred_acc)
+    for acc in available_accounts:
+        if acc in registered_accounts and acc not in ordered:
+            ordered.append(acc)
+    for acc in available_accounts:
+        if acc not in ordered:
+            ordered.append(acc)
+
+    for acc in ordered:
+        client = await get_client(acc, message=None, allow_qr=False)
+        if client is not None:
+            return acc
+    return None
 
 async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, str]:
     global account_checks
@@ -661,30 +745,16 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
     user_id = message.from_user.id
     finished_with_reply = False
     try:
-        available_accounts = [name for name in all_accounts_data.keys() if account_checks.get(name, 0) < SAFE_LIMIT]
-        if not available_accounts:
-            await message.answer("Данный сервис не доступен, пожалуйста подождите", reply_markup=get_main_keyboard(user_id))
-            finished_with_reply = True
-            return
-
         preferred = user_selected_app.get(user_id)
-        candidate_order = ([preferred] if preferred in available_accounts else []) + [
-            acc for acc in available_accounts if acc != preferred
-        ]
-
-        client_name = None
-        for acc in candidate_order:
-            if await get_client(acc, message=None, allow_qr=False):
-                client_name = acc
-                user_selected_app[user_id] = acc
-                break
+        client_name = await resolve_working_client(preferred)
 
         if not client_name:
-            if is_admin_mode(user_id) and candidate_order:
-                client_name = candidate_order[0]
-                user_selected_app[user_id] = client_name
-                if not await get_client(client_name, message=message, allow_qr=True):
-                    await message.answer("❌ Не удалось подключить аккаунт.", reply_markup=get_main_keyboard(user_id))
+            if is_admin_mode(user_id):
+                fallback_acc = preferred if preferred in all_accounts_data else next(iter(all_accounts_data.keys()), None)
+                if fallback_acc and await get_client(fallback_acc, message=message, allow_qr=True):
+                    client_name = fallback_acc
+                else:
+                    await message.answer("❌ Нет авторизованных аккаунтов.", reply_markup=get_main_keyboard(user_id))
                     finished_with_reply = True
                     return
             else:
@@ -692,18 +762,15 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
                 finished_with_reply = True
                 return
 
+        user_selected_app[user_id] = client_name
         names = generate_nick_batch(count_to_request, length_mode, with_digits, is_admin_mode(user_id), is_vip(user_id))
         status_msg = await message.answer(f"🔍 Проверяю {len(names)} ников...")
         free_results, all_results = [], []
         last_edit = 0.0
 
         for i, name in enumerate(names):
-            if account_checks.get(client_name, 0) >= SAFE_LIMIT:
-                next_acc = None
-                for acc in available_accounts:
-                    if account_checks.get(acc, 0) < SAFE_LIMIT and await get_client(acc, message=None, allow_qr=False):
-                        next_acc = acc
-                        break
+            if account_checks.get(client_name, 0) >= SAFE_LIMIT or client_name not in clients:
+                next_acc = await resolve_working_client(None)
                 if next_acc:
                     client_name = next_acc
                     user_selected_app[user_id] = client_name
@@ -712,9 +779,16 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
                     break
 
             is_free, res_text = await check_username_via_tg(name, client_name)
-            if "FloodWait" in res_text:
-                all_results.append(res_text)
-                break
+            if "FloodWait" in res_text or "не подключен" in res_text:
+                next_acc = await resolve_working_client(None)
+                if next_acc and next_acc != client_name:
+                    client_name = next_acc
+                    user_selected_app[user_id] = client_name
+                    is_free, res_text = await check_username_via_tg(name, client_name)
+                if "FloodWait" in res_text:
+                    all_results.append(res_text)
+                    break
+
             all_results.append(res_text)
             if is_free:
                 free_results.append(res_text)
@@ -1108,18 +1182,15 @@ async def handle_screenshot(m: types.Message, state: FSMContext):
 async def setreq_start(callback: types.CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id): return
     user_id = int(callback.data.split("_")[1])
-    await state.update_data(target_user=user_id, apply_immediately=False)
+    admin_id = callback.from_user.id
+    pending_tiktok_approve[admin_id] = {"target_user": user_id, "apply_immediately": False}
+    pm_state = FSMContext(storage=dp.storage, key=StorageKey(bot_id=bot.id, chat_id=admin_id, user_id=admin_id))
+    await pm_state.update_data(target_user=user_id, apply_immediately=False)
+    await pm_state.set_state(TikTokApproveState.waiting_for_req_amount)
     await callback.message.answer(f"Сколько запросов выдать юзеру <code>{user_id}</code>?", parse_mode=ParseMode.HTML)
-    await state.set_state(TikTokApproveState.waiting_for_req_amount); await callback.answer()
+    await callback.answer()
 
-@dp.message(TikTokApproveState.waiting_for_req_amount)
-async def setreq_amount(m: types.Message, state: FSMContext):
-    if not is_admin(m.from_user.id): return
-    if not m.text.isdigit(): return await m.answer("Введи число.")
-    data = await state.get_data()
-    target_user = data["target_user"]
-    amount = int(m.text)
-    apply_now = data.get("apply_immediately", False)
+async def _apply_tiktok_amount(m: types.Message, state: FSMContext, target_user: int, amount: int, apply_now: bool):
     user_requests_for_tiktok[target_user] = amount
     if apply_now:
         user_extra_requests[target_user] = user_extra_requests.get(target_user, 0) + amount
@@ -1132,26 +1203,51 @@ async def setreq_amount(m: types.Message, state: FSMContext):
             pass
     else:
         await m.answer(f"✅ Сохранено. Юзеру <code>{target_user}</code> будет выдано <b>{amount}</b> запросов.", parse_mode=ParseMode.HTML)
+    pending_tiktok_approve.pop(m.from_user.id, None)
     await state.clear()
 
+@dp.message(TikTokApproveState.waiting_for_req_amount)
+async def setreq_amount(m: types.Message, state: FSMContext):
+    if not is_admin(m.from_user.id): return
+    if not m.text or not m.text.strip().isdigit():
+        return await m.answer("Введи число.")
+    data = await state.get_data()
+    fallback = pending_tiktok_approve.get(m.from_user.id, {})
+    target_user = data.get("target_user") or fallback.get("target_user")
+    if not target_user:
+        await state.clear()
+        return
+    apply_now = data.get("apply_immediately", fallback.get("apply_immediately", True))
+    await _apply_tiktok_amount(m, state, int(target_user), int(m.text.strip()), apply_now)
+
+@dp.message(F.chat.type == "private", F.text.regexp(r"^\d+$"))
+async def setreq_amount_fallback(m: types.Message, state: FSMContext):
+    admin_id = m.from_user.id
+    if not is_admin(admin_id) or admin_id not in pending_tiktok_approve:
+        return
+    info = pending_tiktok_approve[admin_id]
+    await _apply_tiktok_amount(m, state, int(info["target_user"]), int(m.text.strip()), info.get("apply_immediately", True))
+
 @dp.callback_query(F.data.startswith("approve_tk_"))
-async def approve_tk(callback: types.CallbackQuery, state: FSMContext):
+async def approve_tk(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id): return
     user_id = int(callback.data.split("_")[2])
-    await callback.message.edit_text("✅ Заявка принята в обработку. Напиши в ЛС боту сколько запросов дать пользователю.")
+    admin_id = callback.from_user.id
+    await callback.message.edit_text("Заявка одобрена")
     try:
+        pm_state = FSMContext(storage=dp.storage, key=StorageKey(bot_id=bot.id, chat_id=admin_id, user_id=admin_id))
+        await pm_state.update_data(target_user=user_id, apply_immediately=True)
+        await pm_state.set_state(TikTokApproveState.waiting_for_req_amount)
+        pending_tiktok_approve[admin_id] = {"target_user": user_id, "apply_immediately": True}
         await bot.send_message(
-            callback.from_user.id,
+            admin_id,
             f"✏️ Сколько запросов дать пользователю <code>{user_id}</code>?",
             parse_mode=ParseMode.HTML
         )
-        await state.update_data(target_user=user_id, apply_immediately=True)
-        await state.set_state(TikTokApproveState.waiting_for_req_amount)
     except Exception:
         amount = user_requests_for_tiktok.get(user_id, 5)
         user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + amount
         stats["total_requests_issued"] += amount; save_state()
-        await callback.message.edit_text(f"✅ Заявка одобрена!\nВыдано <b>{amount}</b> запросов", parse_mode=ParseMode.HTML)
         try: await bot.send_message(user_id, f"🎉 <b>Заявка одобрена!</b>\n\nТебе начислено <b>+{amount} запросов</b>.", parse_mode=ParseMode.HTML)
         except: pass
     await callback.answer("Одобрено!")
@@ -1160,7 +1256,7 @@ async def approve_tk(callback: types.CallbackQuery, state: FSMContext):
 async def reject_tk(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id): return
     user_id = int(callback.data.split("_")[2])
-    await callback.message.edit_text("❌ Заявка отклонена.", parse_mode=ParseMode.HTML)
+    await callback.message.edit_text("Заявка отклонена")
     try: await bot.send_message(user_id, "❌ <b>Заявка отклонена.</b>", parse_mode=ParseMode.HTML)
     except: pass
     await callback.answer("Отклонено!")
@@ -1276,8 +1372,22 @@ async def show_admin_panel(m: types.Message, state: FSMContext):
     builder.button(text="📊 Статистика", callback_data="adm_stats")
     builder.button(text="🎁 Создать промокод", callback_data="adm_create_promo")
     builder.button(text="📝 Редактор меню", callback_data="adm_msg_menu")
+    builder.button(text="💾 Экспорт Base64 (с сессиями)", callback_data="adm_export_b64")
     builder.adjust(1)
     await m.answer("🛠 <b>Админ-панель</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
+
+@dp.callback_query(F.data == "adm_export_b64")
+async def adm_export_b64(callback: types.CallbackQuery):
+    if not is_admin_mode(callback.from_user.id): return await callback.answer()
+    save_state()
+    b64_str = export_state_b64()
+    doc = BufferedInputFile(b64_str.encode("utf-8"), filename="bot_state_b64.txt")
+    await callback.message.answer_document(
+        doc,
+        caption=f"💾 Актуальный <code>BOT_STATE_B64</code> (включая сессии: {', '.join(sorted(registered_accounts)) or 'нет'}).",
+        parse_mode=ParseMode.HTML
+    )
+    await callback.answer()
 
 @dp.callback_query(F.data == "adm_app")
 async def adm_app(callback: types.CallbackQuery):
@@ -1285,11 +1395,12 @@ async def adm_app(callback: types.CallbackQuery):
     builder = InlineKeyboardBuilder()
     for name, data in all_accounts_data.items():
         left = SAFE_LIMIT - account_checks.get(name, 0)
-        builder.button(text=f"📱 Выбрать {name} ({left}/{SAFE_LIMIT})", callback_data=f"set_app_{name}")
+        mark = "🟢" if (name in clients or name in registered_accounts) else "⚪️"
+        builder.button(text=f"{mark} {name} ({left}/{SAFE_LIMIT})", callback_data=f"set_app_{name}")
         builder.button(text=f"🔑 По коду: {name}", callback_data=f"login_acc_{name}")
         builder.button(text=f"📷 QR: {name}", callback_data=f"qr_acc_{name}")
     builder.adjust(3)
-    await callback.message.answer("Выбери аккаунт или способ входа:", reply_markup=builder.as_markup())
+    await callback.message.answer("Выбери аккаунт или способ входа (🟢 — зарегистрирован):", reply_markup=builder.as_markup())
     await callback.answer()
 
 @dp.callback_query(F.data.startswith("set_app_"))
@@ -1315,7 +1426,7 @@ async def login_acc_start(callback: types.CallbackQuery, state: FSMContext):
     if not data or not data.get("API_ID") or not data.get("API_HASH"):
         return await callback.answer("Не заданы API_ID или API_HASH!", show_alert=True)
 
-    session_path = os.path.join("/data", "main_belarus_1_session" if acc_name == "main" else f"session_{acc_name}")
+    session_path = get_session_base_path(acc_name)
     client = TelegramClient(session_path, data["API_ID"], data["API_HASH"])
     await client.connect()
     pending_login_clients[callback.from_user.id] = {"acc_name": acc_name, "client": client}
@@ -1370,7 +1481,9 @@ async def login_acc_code(m: types.Message, state: FSMContext):
             phone_code_hash=entry["phone_code_hash"]
         )
         clients[entry["acc_name"]] = entry["client"]
+        registered_accounts.add(entry["acc_name"])
         user_selected_app[m.from_user.id] = entry["acc_name"]
+        save_state()
         pending_login_clients.pop(m.from_user.id, None)
         await state.clear()
         await m.answer(f"✅ Аккаунт <b>{entry['acc_name']}</b> авторизован и сохранён!", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
@@ -1391,7 +1504,9 @@ async def login_acc_password(m: types.Message, state: FSMContext):
     try:
         await entry["client"].sign_in(password=m.text)
         clients[entry["acc_name"]] = entry["client"]
+        registered_accounts.add(entry["acc_name"])
         user_selected_app[m.from_user.id] = entry["acc_name"]
+        save_state()
         pending_login_clients.pop(m.from_user.id, None)
         await state.clear()
         await m.answer(f"✅ Аккаунт <b>{entry['acc_name']}</b> авторизован (с 2FA)!", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
@@ -1565,9 +1680,16 @@ async def adm_toggle_fake(callback: types.CallbackQuery, state: FSMContext):
     else: admin_test_mode.add(callback.from_user.id)
     await show_admin_panel(callback.message, state); await callback.answer("ОК")
 
+async def init_all_registered_clients():
+    for acc_name in all_accounts_data:
+        client = await get_client(acc_name, message=None, allow_qr=False)
+        if client is not None:
+            print(f"[+] Аккаунт {acc_name} успешно подключён")
+
 async def main():
     print("Запуск Spookyelite...")
     load_state()
+    await init_all_registered_clients()
     dp.message.register(start, Command("start"))
     dp.message.register(offadv_command, Command("offadv"))
     dp.message.register(balance_cmd, Command("balance"))
