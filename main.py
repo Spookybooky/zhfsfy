@@ -49,6 +49,7 @@ user_counts = {}
 user_settings = {}
 user_length_mode = {}
 user_with_digits = {}
+user_pets = {}
 admin_reply_state = {}
 pending_referrals = {}
 TEMP_DIGITS_CHOICE = {}
@@ -58,9 +59,11 @@ user_requests_for_tiktok = {}
 tiktok_media_groups = {}
 
 MESSAGES = {
-    "1": "👋 <b>Добро пожаловать!</b>\n\nТы в лучшем боте для генерации юзернеймов <b>Spookyelite</b>.",
-    "2": "⚖️ <b>Оценка юзернеймов</b>\n\nНапиши ник (от 5 символов), и я скажу его ценность.",
-    "3": "📸 <b>TikTok Задания</b>"
+    "1": "👋 <b>Добро пожаловать в Spookyelite!</b>\n\nГенератор, оценка и отслеживание юзернеймов в одном месте.",
+    "2": "⚖️ <b>Оценка юзернеймов</b>\n\nНапиши ник (от 5 символов), и я оценю его в баллах и <b>GRAM</b>.",
+    "3": "📸 <b>TikTok Задания</b>",
+    "4": "👤 <b>ТВОЙ ПРОФИЛЬ</b>",
+    "5": "🎁 <b>Реферальная система</b>"
 }
 MESSAGES_PHOTOS = {}
 
@@ -117,6 +120,7 @@ DATA_FILE = "/data/limits.json"
 MAIN_MENU_BUTTONS = {
     "🚀 Сгенерировать",
     "⚖️ Оценка",
+    "🐾 Питомец @user",
     "👤 Профиль",
     "🎁 Рефералы",
     "📸 TikTok Задания",
@@ -145,6 +149,7 @@ class PromoCreateState(StatesGroup):
 class TikTokApproveState(StatesGroup): waiting_for_req_amount = State()
 class EditMsgState(StatesGroup): waiting_for_text = State()
 class EvalState(StatesGroup): waiting_for_username = State()
+class PetState(StatesGroup): waiting_for_pet_username = State()
 
 def get_session_base_path(acc_name: str) -> str:
     return os.path.join("/data", "main_belarus_1_session" if acc_name == "main" else f"session_{acc_name}")
@@ -178,7 +183,7 @@ def _restore_sessions_b64(encoded: dict):
                 print(f"[!] Не удалось восстановить сессию {acc_name}: {e}")
 
 def _apply_state(data):
-    global user_premium, user_vip, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, user_referrals_lvl2, all_users, stats, account_checks, pending_referrals, BANNED_USERS, PROMOCODES, MESSAGES, MESSAGES_PHOTOS, user_referral_stats, registered_accounts
+    global user_premium, user_vip, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, user_referrals_lvl2, all_users, stats, account_checks, pending_referrals, BANNED_USERS, PROMOCODES, MESSAGES, MESSAGES_PHOTOS, user_referral_stats, registered_accounts, user_pets
     user_premium = set(data.get("premium", []))
     user_vip = set(data.get("vip", []))
     user_extra_requests = {int(k): v for k, v in data.get("extra", {}).items()}
@@ -191,6 +196,7 @@ def _apply_state(data):
     user_referrals_lvl2 = {int(k): v for k, v in data.get("referrals_lvl2", {}).items()}
     user_referral_stats = {int(k): v for k, v in data.get("referral_stats", {}).items()}
     pending_referrals = {int(k): v for k, v in data.get("pending_referrals", {}).items()}
+    user_pets = {int(k): v for k, v in data.get("pets", {}).items()}
     all_users = set(data.get("all_users", []))
     stats.update(data.get("stats", {}))
     if "checks" in data: account_checks.update(data["checks"])
@@ -229,6 +235,7 @@ def save_state():
             "referrals_lvl2": {str(k): v for k, v in user_referrals_lvl2.items()},
             "referral_stats": {str(k): v for k, v in user_referral_stats.items()},
             "pending_referrals": {str(k): v for k, v in pending_referrals.items()},
+            "pets": {str(k): v for k, v in user_pets.items()},
             "all_users": list(all_users), "stats": stats, "checks": account_checks,
             "banned": list(BANNED_USERS), "promocodes": PROMOCODES,
             "messages": MESSAGES, "messages_photos": MESSAGES_PHOTOS,
@@ -250,6 +257,7 @@ def export_state_b64() -> str:
         "referrals_lvl2": {str(k): v for k, v in user_referrals_lvl2.items()},
         "referral_stats": {str(k): v for k, v in user_referral_stats.items()},
         "pending_referrals": {str(k): v for k, v in pending_referrals.items()},
+        "pets": {str(k): v for k, v in user_pets.items()},
         "all_users": list(all_users), "stats": stats, "checks": account_checks,
         "banned": list(BANNED_USERS), "promocodes": PROMOCODES,
         "messages": MESSAGES, "messages_photos": MESSAGES_PHOTOS,
@@ -289,6 +297,44 @@ def get_requests_left(user_id: int) -> int:
     used = get_daily_usage(user_id)
     return max(0, limit - used) + user_extra_requests.get(user_id, 0)
 
+async def _reward_pending_referral_if_ready(user_id: int, force: bool = False):
+    ref_id = pending_referrals.get(user_id)
+    if not ref_id:
+        return
+    if not force and not is_admin(ref_id) and get_daily_usage(user_id) < get_daily_limit(user_id):
+        return
+    pending_referrals.pop(user_id, None)
+    lvl1_list = user_referrals.setdefault(ref_id, [])
+    if isinstance(lvl1_list, list) and user_id not in lvl1_list:
+        lvl1_list.append(user_id)
+    user_extra_requests[ref_id] = user_extra_requests.get(ref_id, 0) + 3
+    user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + 2
+    if ref_id not in user_referral_stats or not isinstance(user_referral_stats[ref_id], dict):
+        user_referral_stats[ref_id] = {"earned": 0}
+    user_referral_stats[ref_id]["earned"] = user_referral_stats[ref_id].get("earned", 0) + 3
+    if ref_id in referred_by:
+        lvl2_id = referred_by[ref_id]
+        lvl2_list = user_referrals_lvl2.setdefault(lvl2_id, [])
+        if isinstance(lvl2_list, list) and user_id not in lvl2_list:
+            lvl2_list.append(user_id)
+    save_state()
+    try:
+        await bot.send_message(
+            ref_id,
+            "🎉 <b>Реферал засчитан!</b>\n\nТебе начислено <b>+3 запроса</b> за приглашённого друга.",
+            parse_mode=ParseMode.HTML
+        )
+    except Exception:
+        pass
+    try:
+        await bot.send_message(
+            user_id,
+            "🎁 <b>Реферальный бонус!</b>\n\nТебе начислено <b>+2 запроса</b> за переход по реферальной ссылке.",
+            parse_mode=ParseMode.HTML
+        )
+    except Exception:
+        pass
+
 def consume_requests(user_id: int, amount: int):
     if is_admin_mode(user_id): return
     now = datetime.now()
@@ -303,6 +349,8 @@ def consume_requests(user_id: int, amount: int):
     rem = amount - from_daily
     if rem > 0: user_extra_requests[user_id] = max(0, user_extra_requests.get(user_id, 0) - rem)
     save_state()
+    if user_id in pending_referrals and data["used"] >= limit:
+        asyncio.create_task(_reward_pending_referral_if_ready(user_id, force=True))
 
 async def check_subscriptions(user_id: int) -> bool:
     if is_admin(user_id): return True
@@ -325,9 +373,9 @@ def get_sub_keyboard():
 def get_main_keyboard(user_id: int):
     builder = ReplyKeyboardBuilder()
     builder.row(KeyboardButton(text="🚀 Сгенерировать"), KeyboardButton(text="⚖️ Оценка"))
-    builder.row(KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Рефералы"))
-    builder.row(KeyboardButton(text="📸 TikTok Задания"), KeyboardButton(text="⚡ Купить запросы"))
-    builder.row(KeyboardButton(text="💎 Донат"))
+    builder.row(KeyboardButton(text="🐾 Питомец @user"), KeyboardButton(text="👤 Профиль"))
+    builder.row(KeyboardButton(text="🎁 Рефералы"), KeyboardButton(text="📸 TikTok Задания"))
+    builder.row(KeyboardButton(text="⚡ Купить запросы"), KeyboardButton(text="💎 Донат"))
     if is_admin_mode(user_id): builder.row(KeyboardButton(text="🛠 Админ-панель"))
     return builder.as_markup(resize_keyboard=True)
 
@@ -337,11 +385,20 @@ def get_eval_again_keyboard():
     builder.adjust(1)
     return builder.as_markup()
 
+def get_pet_keyboard(has_pet: bool):
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🔄 Проверить сейчас", callback_data="pet_check")
+    builder.button(text="✏️ Сменить питомца" if has_pet else "➕ Завести питомца", callback_data="pet_set")
+    if has_pet:
+        builder.button(text="🗑 Отпустить", callback_data="pet_release")
+    builder.adjust(1)
+    return builder.as_markup()
+
 def get_generate_keyboard(user_id: int):
     builder = InlineKeyboardBuilder()
     builder.button(text="5 букв ✅" if is_premium(user_id) else "5 букв 🔒", callback_data="len_5")
     builder.button(text="6-7 букв 🆓", callback_data="len_6_7")
-    builder.button(text="9-12 букв 💎", callback_data="len_9_12")
+    builder.button(text="10-12 букв 💎", callback_data="len_9_12")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -370,6 +427,25 @@ def get_topup_keyboard():
     builder.adjust(1)
     return builder.as_markup()
 
+def _build_readable_nick(target_length: int, with_digits: bool = False) -> str:
+    vowels = "aeiou"
+    consonants = "bcdfghklmnprstvwyz"
+    chars = []
+    start_vowel = random.random() < 0.35
+    for i in range(target_length):
+        is_v_pos = (i % 2 == 1) if not start_vowel else (i % 2 == 0)
+        if random.random() < 0.16:
+            is_v_pos = not is_v_pos
+        pool = vowels if is_v_pos else consonants
+        ch = random.choice(pool)
+        if chars and ch == chars[-1]:
+            alt_pool = consonants if is_v_pos else vowels
+            ch = random.choice(alt_pool)
+        chars.append(ch)
+    if with_digits and target_length >= 6 and random.random() < 0.35:
+        chars[-1] = str(random.randint(1, 9))
+    return "".join(chars)
+
 def generate_username_by_luck(target_length: int, vip_bonus: bool, with_digits: bool = False) -> str:
     target_length = max(5, target_length)
     vowels = "aeiouy"
@@ -383,69 +459,100 @@ def generate_username_by_luck(target_length: int, vip_bonus: bool, with_digits: 
     return "".join(random.choices(chars, k=target_length))
 
 def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admin_user: bool, is_vip_user: bool) -> list[str]:
-    lengths = [5] if length_mode == "len_5" else ([6, 7] if length_mode == "len_6_7" else list(range(9, 13)))
+    lengths = [5] if length_mode == "len_5" else ([6, 7] if length_mode == "len_6_7" else [10, 11, 12])
     result, seen, attempts = [], set(), 0
     while len(result) < count and attempts < count * 50:
         attempts += 1
         L = max(5, random.choice(lengths))
-        if is_admin_user: nick = "".join(random.choices("aeiouybcdfghjklmnpqrstvwxz", k=L))
-        else: nick = generate_username_by_luck(L, is_vip_user, with_digits)
+        if length_mode == "len_5":
+            if is_admin_user:
+                nick = "".join(random.choices("aeiouybcdfghjklmnpqrstvwxz", k=L))
+            else:
+                nick = generate_username_by_luck(L, is_vip_user, with_digits)
+        elif L in (6, 7, 10, 11, 12):
+            nick = _build_readable_nick(L, with_digits)
+        else:
+            nick = generate_username_by_luck(L, is_vip_user, with_digits)
         if len(nick) >= 5 and nick not in seen:
             seen.add(nick)
             result.append(nick)
     return result
 
 BRAND_PATTERN = re.compile(
-    r'(durov|telegram|tiktok|google|apple|microsoft|ton|gram|crypto|bitcoin|btc|eth|nft|'
+    r'(durov|durove|telegram|tiktok|google|apple|microsoft|ton|gram|crypto|bitcoin|btc|eth|nft|'
     r'elite|spooky|king|queen|boss|lord|god|angel|demon|dark|night|shadow|ghost|wolf|'
     r'fox|bear|lion|tiger|dragon|star|moon|sun|sky|fire|ice|gold|silver|diamond|vip|'
     r'pro|top|best|rich|cash|money|bank|pay|coin|wallet|market|shop|store|game|play|'
     r'music|art|film|news|club|team|gang|clan|squad|alex|ivan|max|mark|elon|musk|pavel)'
 )
 
+FAMOUS_NAMES = {
+    "durov", "durove", "pavel", "elon", "musk", "zuckerberg", "bezos", "altman",
+    "vitalik", "buterin", "satoshi", "drake", "kanye", "ye", "messi", "ronaldo",
+    "neymar", "mbappe", "snoop", "eminem", "rihanna", "beyonce", "adele", "weeknd",
+    "morgenshtern", "buster", "bratishkin", "mellstroy", "pewdiepie", "mrbeast", "kai",
+    "ishowspeed", "xqc", "hasan", "ninjaboi", "shroud", "pokimane", "valkyrae", "billie",
+    "taylor", "ariana", "justin", "selena", "postmalone", "travis", "kendrick", "khalid"
+}
+
+COMMON_WORDS = {
+    "admin", "owner", "official", "real", "public", "channel", "chat", "group",
+    "bot", "support", "help", "info", "live", "stream", "streamer", "youtuber", "singer",
+    "video", "photo", "media", "world", "global", "space", "cyber", "neo", "flux",
+    "nova", "aura", "vibe", "flow", "echo", "zero", "one", "prime", "alpha", "omega",
+    "ultra", "mega", "hyper", "super", "magic", "dream", "hope", "faith", "soul",
+    "mind", "heart", "legend", "icon", "star", "famous", "creator", "artist"
+}
+
+def _classify_identity(clean: str) -> str:
+    if clean in FAMOUS_NAMES or any(name in clean and len(name) >= 4 for name in FAMOUS_NAMES):
+        return "celebrity"
+    if BRAND_PATTERN.search(clean):
+        return "brand"
+    if clean in COMMON_WORDS or any(word in clean and len(word) >= 4 for word in COMMON_WORDS):
+        return "word"
+    return "generic"
+
 def estimate_gram_price(username: str, score: int) -> str:
-    clean = username.lower().replace("@", "").strip()
+    clean = re.sub(r'[^a-z0-9_]', '', username.lower().replace("@", "").strip())
     length = max(5, len(clean))
     vowels = sum(1 for c in clean if c in "aeiouy")
     consonants = sum(1 for c in clean if c in "bcdfghjklmnpqrstvwxz")
     digits = sum(1 for c in clean if c.isdigit())
+    kind = _classify_identity(clean)
 
-    if length == 5:
-        price = 18.0
-    elif length in (6, 7):
-        price = 7.5
-    elif length <= 9:
-        price = 3.0
+    if kind == "celebrity":
+        price = 750.0 if length <= 6 else (420.0 if length <= 8 else 210.0)
+    elif kind == "brand":
+        price = 520.0 if length <= 6 else (280.0 if length <= 8 else 140.0)
+    elif kind == "word":
+        price = 260.0 if length <= 6 else (140.0 if length <= 8 else 70.0)
     else:
-        price = 1.2
-
-    if BRAND_PATTERN.search(clean):
-        price *= 1.6
+        if length == 5:
+            price = 28.0
+        elif length in (6, 7):
+            price = 11.5
+        elif length <= 9:
+            price = 4.5
+        else:
+            price = 1.8
 
     readability_ratio = vowels / length
     if 0.25 <= readability_ratio <= 0.65 and vowels >= 1:
         price *= 1.15
-    elif vowels == 0:
-        price *= 0.35
+    elif vowels == 0 and kind == "generic":
+        price *= 0.4
 
-    alternations = sum(
-        1 for i in range(length - 1)
-        if clean[i].isalpha() and clean[i + 1].isalpha()
-        and ((clean[i] in "aeiouy") != (clean[i + 1] in "aeiouy"))
-    )
-    if alternations >= length - 2:
-        price *= 1.15
-
-    price *= (0.4 + score * 0.08)
+    price *= (0.6 + score * 0.08)
 
     if digits > 0:
-        price *= max(0.15, 0.65 ** digits)
+        price *= max(0.3, 0.75 ** digits)
     if "_" in clean:
+        price *= 0.7
+    if consonants > length * 0.8 and kind == "generic":
         price *= 0.55
-    if consonants > length * 0.8:
-        price *= 0.5
 
-    price = max(0.5, price)
+    price = max(1.0, price)
     if price >= 100:
         return f"{round(price):,}".replace(",", " ")
     if price >= 10:
@@ -457,7 +564,8 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     length = len(username)
     vowels = sum(1 for c in username if c in "aeiouy")
     digits = sum(1 for c in username if c.isdigit())
-    score = 3
+    kind = _classify_identity(username)
+    score = 5 if kind != "generic" else 3
     reasons = []
 
     if length < 5:
@@ -466,86 +574,93 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     if re.search(r'(scam|fraud|porno|porn|sex|nazi|hitler|drugs|meth|cocaine)', username):
         score -= 5; reasons.append("❌ Запрещённая тематика")
 
-    if BRAND_PATTERN.search(username):
-        score += 2; reasons.append("🔥 Узнаваемое слово / бренд / имя")
+    if kind == "celebrity":
+        score += 4; reasons.append("🌟 Знаменитость / стример / ютубер / певец")
+    elif kind == "brand":
+        score += 4; reasons.append("🔥 Сильный бренд / ключевое слово")
+    elif kind == "word":
+        score += 3; reasons.append("✨ Полноценное слово")
 
     if length == 5:
-        score += 3; reasons.append("✅ Длина 5 символов")
+        score += 2; reasons.append("✅ Длина 5 символов")
     elif length in (6, 7):
         score += 1; reasons.append("✅ Хорошая длина")
     elif length <= 9:
         score -= 1; reasons.append("⚠️ Средняя длина")
     else:
-        score -= 3; reasons.append("❌ Слишком длинный")
+        score -= 2; reasons.append("❌ Длинный юзернейм")
 
-    if vowels == 0:
-        score -= 4; reasons.append("❌ Нет гласных")
-    elif vowels == 1 and length > 5:
-        score -= 2; reasons.append("⚠️ Мало гласных")
+    if vowels == 0 and kind == "generic":
+        score -= 3; reasons.append("❌ Нет гласных")
     elif vowels >= 2:
         score += 1; reasons.append("✅ Хорошо читается")
 
-    alternations = 0
-    for i in range(len(username) - 1):
-        c1_v = username[i] in "aeiouy"
-        c2_v = username[i + 1] in "aeiouy"
-        if username[i].isalpha() and username[i + 1].isalpha() and c1_v != c2_v:
-            alternations += 1
-    if length >= 5 and alternations >= length - 2:
-        score += 1; reasons.append("✅ Плавное звучание")
-
-    if any(c in username for c in "xzjq"):
-        score -= 2; reasons.append("⚠️ Редкие буквы (x/z/j/q)")
-
     if digits > 0:
-        score -= 3; reasons.append("❌ Есть цифры")
+        score -= 2; reasons.append("❌ Есть цифры")
     if "_" in username:
-        score -= 2; reasons.append("⚠️ Есть нижнее подчёркивание")
+        score -= 1; reasons.append("⚠️ Есть нижнее подчёркивание")
     if re.search(r'(.)\1{2,}', username):
         score -= 2; reasons.append("⚠️ Повторы букв")
-    if re.search(r'[bcdfghjklmnpqrstvwxz]{4,}', username):
-        score -= 3; reasons.append("❌ Скопление согласных")
 
     score = max(1, min(10, score))
     return score, "\n".join(reasons)
+
+def _fit_font(draw: ImageDraw.ImageDraw, text: str, font_path: str | None, max_w: int, start_size: int, min_size: int = 24):
+    if not font_path or not os.path.exists(font_path):
+        return ImageFont.load_default()
+    size = start_size
+    while size >= min_size:
+        font = ImageFont.truetype(font_path, size)
+        bbox = draw.textbbox((0, 0), text, font=font)
+        if (bbox[2] - bbox[0]) <= max_w:
+            return font
+        size -= 4
+    return ImageFont.truetype(font_path, min_size)
 
 def build_eval_card_image(username: str, score: int, gram_price: str) -> bytes | None:
     if not PIL_AVAILABLE:
         return None
     try:
-        w, h = 1200, 680
-        img = Image.new("RGB", (w, h), (14, 16, 24))
+        w, h = 1280, 720
+        img = Image.new("RGB", (w, h), (12, 15, 24))
         draw = ImageDraw.Draw(img)
 
-        draw.rectangle([20, 20, w - 20, h - 20], outline=(88, 118, 255), width=5)
-        draw.rectangle([20, 20, w - 20, 118], fill=(28, 34, 54))
-
-        font_header = ImageFont.load_default()
-        font_title = ImageFont.load_default()
-        font_label = ImageFont.load_default()
-        font_stat = ImageFont.load_default()
-        for font_path in (
+        font_path = None
+        for candidate in (
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         ):
-            if os.path.exists(font_path):
-                font_header = ImageFont.truetype(font_path, 42)
-                font_title = ImageFont.truetype(font_path, 96)
-                font_label = ImageFont.truetype(font_path, 38)
-                font_stat = ImageFont.truetype(font_path, 62)
+            if os.path.exists(candidate):
+                font_path = candidate
                 break
 
-        draw.text((48, 46), "SPOOKYELITE • ОЦЕНКА", fill=(165, 180, 255), font=font_header)
-        draw.text((48, 155), f"@{username}", fill=(255, 255, 255), font=font_title)
+        draw.rounded_rectangle([24, 24, w - 24, h - 24], radius=32, fill=(18, 22, 36), outline=(99, 102, 241), width=4)
+        draw.rounded_rectangle([24, 24, w - 24, 122], radius=32, fill=(30, 36, 58))
+        draw.rectangle([24, 90, w - 24, 122], fill=(30, 36, 58))
+
+        f_top = _fit_font(draw, "SPOOKYELITE // EVALUATION", font_path, 600, 36, 22)
+        f_tag = _fit_font(draw, "GRAM VALUATION", font_path, 360, 30, 20)
+        draw.text((56, 54), "SPOOKYELITE // EVALUATION", fill=(165, 180, 252), font=f_top)
+        tag_text = "GRAM VALUATION"
+        tb = draw.textbbox((0, 0), tag_text, font=f_tag)
+        draw.text((w - 56 - (tb[2] - tb[0]), 58), tag_text, fill=(125, 211, 252), font=f_tag)
+
+        nick_display = f"@{username}"
+        f_nick = _fit_font(draw, nick_display, font_path, w - 120, 128, 48)
+        draw.text((56, 152), nick_display, fill=(255, 255, 255), font=f_nick)
 
         score_color = (74, 222, 128) if score >= 7 else ((250, 204, 21) if score >= 4 else (248, 113, 113))
-        draw.rounded_rectangle([48, 320, 575, 620], radius=24, fill=(24, 30, 48), outline=(70, 86, 132), width=3)
-        draw.text((78, 355), "БАЛЛ", fill=(180, 190, 215), font=font_label)
-        draw.text((78, 445), f"{score} / 10", fill=score_color, font=font_stat)
+        draw.rounded_rectangle([56, 325, 616, 664], radius=28, fill=(24, 30, 48), outline=(71, 85, 105), width=3)
+        f_lbl = _fit_font(draw, "SCORE", font_path, 480, 42, 24)
+        f_score = _fit_font(draw, f"{score} / 10", font_path, 490, 96, 40)
+        draw.text((92, 362), "SCORE", fill=(148, 163, 184), font=f_lbl)
+        draw.text((92, 465), f"{score} / 10", fill=score_color, font=f_score)
 
-        draw.rounded_rectangle([625, 320, 1152, 620], radius=24, fill=(24, 30, 48), outline=(70, 86, 132), width=3)
-        draw.text((655, 355), "ЦЕНА", fill=(180, 190, 215), font=font_label)
-        draw.text((655, 445), f"{gram_price} GRAM", fill=(56, 189, 248), font=font_stat)
+        price_display = f"{gram_price} GRAM"
+        draw.rounded_rectangle([664, 325, w - 56, 664], radius=28, fill=(24, 30, 48), outline=(71, 85, 105), width=3)
+        f_price = _fit_font(draw, price_display, font_path, 490, 86, 36)
+        draw.text((700, 362), "VALUE", fill=(148, 163, 184), font=f_lbl)
+        draw.text((700, 468), price_display, fill=(56, 189, 248), font=f_price)
 
         buf = io.BytesIO()
         img.save(buf, format="PNG")
@@ -741,6 +856,29 @@ async def check_username_via_tg(username: str, client_name: str) -> tuple[bool, 
     except Exception as e:
         return False, f"🚨 Ошибка ({type(e).__name__})"
 
+async def check_pet_status(username: str) -> str:
+    clean = username.lower().lstrip("@").strip()
+    acc_name = await resolve_working_client(None)
+    if not acc_name:
+        return "⏳ Нет активных сессий для проверки"
+    tg_client = clients.get(acc_name)
+    if not tg_client:
+        return "⏳ Аккаунт не подключен"
+    try:
+        await asyncio.wait_for(
+            tg_client(functions.contacts.ResolveUsernameRequest(username=clean)),
+            timeout=10
+        )
+        return "🔴 Занят"
+    except UsernameNotOccupiedError:
+        return "🟢 Свободен"
+    except UsernamePurchaseAvailableError:
+        return "💎 На Fragment"
+    except FloodWaitError as e:
+        return f"⏳ FloodWait ({e.seconds}s)"
+    except Exception:
+        return "⚪️ Нет данных"
+
 async def run_generation_for_user(message: types.Message, count_to_request: int, length_mode: str, with_digits: bool):
     user_id = message.from_user.id
     finished_with_reply = False
@@ -860,13 +998,22 @@ async def start(m: types.Message, state: FSMContext):
 
     args = m.text.split()
     if len(args) > 1 and args[1].startswith("ref_") and user_id not in referred_by:
-        ref_id = int(args[1].replace("ref_", ""))
-        if ref_id != user_id and is_new:
+        try:
+            ref_id = int(args[1].replace("ref_", ""))
+        except ValueError:
+            ref_id = None
+        if ref_id and ref_id != user_id and (is_new or user_id in ADMIN_IDS):
             referred_by[user_id] = ref_id
             pending_referrals[user_id] = ref_id
             save_state()
-            try: await bot.send_message(ref_id, "🎉 Твой друг перешёл по ссылке!\n\nЗапросы засчитаются, когда он потратит свой дневной лимит.")
-            except: pass
+            try:
+                await bot.send_message(
+                    ref_id,
+                    "🎉 <b>Твой друг перешёл по ссылке!</b>\n\nЗапросы засчитаются, когда он потратит свой дневной лимит.",
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception:
+                pass
 
     if not await check_subscriptions(user_id):
         return await m.answer("👋 <b>Добро пожаловать в Spookyelite!</b>\n\nПодпишись на каналы:", reply_markup=get_sub_keyboard(), parse_mode=ParseMode.HTML)
@@ -892,6 +1039,83 @@ async def generate_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     await state.clear()
     await m.answer("Выбери длину ников для генерации:", reply_markup=get_generate_keyboard(m.from_user.id))
+
+@dp.message(F.text == "🐾 Питомец @user")
+async def pet_menu(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
+    await state.clear()
+    user_id = m.from_user.id
+    pet = user_pets.get(user_id)
+    if not pet:
+        await m.answer(
+            "🐾 <b>Питомец @user</b>\n\nУ тебя пока нет питомца-юзернейма.\nНажми кнопку ниже, чтобы завести его и следить за статусом.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=get_pet_keyboard(False)
+        )
+        return
+    status_str = await check_pet_status(pet)
+    await m.answer(
+        f"🐾 <b>Твой питомец:</b> <code>@{pet}</code>\n📡 <b>Статус:</b> {status_str}",
+        parse_mode=ParseMode.HTML,
+        reply_markup=get_pet_keyboard(True)
+    )
+
+@dp.callback_query(F.data == "pet_set")
+async def pet_set_cb(callback: types.CallbackQuery, state: FSMContext):
+    if is_banned(callback.from_user.id): return
+    await callback.message.answer("🐾 Напиши юзернейм питомца (от 5 символов, например: <code>@mypetnick</code> или /cancel):", parse_mode=ParseMode.HTML)
+    await state.set_state(PetState.waiting_for_pet_username)
+    await callback.answer()
+
+@dp.message(PetState.waiting_for_pet_username, F.text)
+async def pet_save_username(m: types.Message, state: FSMContext):
+    if is_banned(m.from_user.id): return
+    if m.text in MAIN_MENU_BUTTONS:
+        await state.clear()
+        return
+    if m.text.strip() == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    clean = re.sub(r'[^a-zA-Z0-9_]', '', m.text.strip().lstrip("@").lower())
+    if len(clean) < 5:
+        return await m.answer("⚠️ Юзернейм питомца должен быть не короче 5 символов.")
+    user_pets[m.from_user.id] = clean
+    save_state()
+    await state.clear()
+    status_str = await check_pet_status(clean)
+    await m.answer(
+        f"✅ Питомец <code>@{clean}</code> добавлен!\n📡 <b>Статус:</b> {status_str}",
+        parse_mode=ParseMode.HTML,
+        reply_markup=get_pet_keyboard(True)
+    )
+
+@dp.callback_query(F.data == "pet_check")
+async def pet_check_cb(callback: types.CallbackQuery):
+    if is_banned(callback.from_user.id): return
+    pet = user_pets.get(callback.from_user.id)
+    if not pet:
+        return await callback.answer("Сначала заведи питомца!", show_alert=True)
+    status_str = await check_pet_status(pet)
+    try:
+        await callback.message.edit_text(
+            f"🐾 <b>Твой питомец:</b> <code>@{pet}</code>\n📡 <b>Статус:</b> {status_str}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=get_pet_keyboard(True)
+        )
+    except Exception:
+        pass
+    await callback.answer("Обновлено!")
+
+@dp.callback_query(F.data == "pet_release")
+async def pet_release_cb(callback: types.CallbackQuery):
+    if is_banned(callback.from_user.id): return
+    user_pets.pop(callback.from_user.id, None)
+    save_state()
+    await callback.message.edit_text(
+        "🐾 Питомец отпущен.",
+        reply_markup=get_pet_keyboard(False)
+    )
+    await callback.answer()
 
 @dp.message(F.text == "👤 Профиль")
 async def profile_menu(m: types.Message, state: FSMContext):
@@ -936,45 +1160,53 @@ async def profile_menu(m: types.Message, state: FSMContext):
     left_text = "∞" if left == -1 else str(left)
     limit_text = "∞" if is_admin_mode(user_id) else str(limit)
 
+    header = MESSAGES.get("4", "👤 <b>ТВОЙ ПРОФИЛЬ</b>")
     profile_text = (
-        f"👤 <b>ТВОЙ ПРОФИЛЬ</b>\n"
-        f"━━━━━━━━━━━━━━━\n\n"
-        f"🆔 ID: <code>{user_id}</code>\n"
-        f"📊 Запросов осталось: <b>{left_text}</b>\n"
-        f"📈 Использовано за период: <b>{used}</b>\n"
-        f"🎯 Дневной лимит: <b>{limit_text}</b>\n"
-        f"💎 Статус: <b>{status}</b>\n\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"🎁 <b>РЕФЕРАЛЬНАЯ СИСТЕМА</b>\n\n"
-        f"👤 Рефералы 1 уровня: <b>{lvl1_count}</b>\n"
-        f"👥 Рефералы 2 уровня: <b>{lvl2_count}</b>\n"
-        f"🤝 Заработано запросов: <b>{earned}</b>"
+        f"{header}\n"
+        f"────────────────────────\n"
+        f"🆔 <b>ID:</b> <code>{user_id}</code>\n"
+        f"💎 <b>Статус:</b> {status}\n"
+        f"📊 <b>Запросов осталось:</b> <code>{left_text}</code>\n"
+        f"📈 <b>Использовано за период:</b> <code>{used}</code>\n"
+        f"🎯 <b>Дневной лимит:</b> <code>{limit_text}</code>\n"
+        f"────────────────────────\n"
+        f"🎁 <b>РЕФЕРАЛЫ</b>\n"
+        f"• <b>1 уровень:</b> <code>{lvl1_count}</code>\n"
+        f"• <b>2 уровень:</b> <code>{lvl2_count}</code>\n"
+        f"• <b>Заработано запросов:</b> <code>{earned}</code>"
     )
 
-    await m.answer(
-        profile_text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=builder.as_markup()
-    )
+    photo = MESSAGES_PHOTOS.get("4")
+    if photo:
+        await m.answer_photo(photo, caption=profile_text[:1024], parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
+    else:
+        await m.answer(
+            profile_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=builder.as_markup()
+        )
 
 @dp.message(F.text == "🎁 Рефералы")
 async def referrals_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     await state.clear()
     ref_link = f"https://t.me/{(await bot.get_me()).username}?start=ref_{m.from_user.id}"
+    header = MESSAGES.get("5", "🎁 <b>Реферальная система</b>")
     text = (
-        f"🎁 <b>Реферальная система</b>\n\n"
-        f"Приглашай друзей и получай процент с каждой их покупки:\n\n"
-        f"<b>👤 1 уровень</b> — друг, который пришёл по твоей ссылке\n"
-        f"<b>👥 2 уровень</b> — друг твоего друга\n\n"
-        f"💰 <b>Сколько ты получаешь:</b>\n"
-        f"1 уровень — <b>3 запроса</b> за его вход и <b>5 запросов</b> за покупку любого тарифа/пакета\n"
-        f"2 уровень — <b>2 запроса</b> за любую покупку тарифа/пакета\n\n"
-        f"🎁 Друг получает <b>2 запроса</b> за регистрацию по твоей ссылке.\n"
-        f"<i>Реферал засчитывается только если он потратит лимит запросов.</i>\n\n"
-        f"🔗 Твоя ссылка:\n<code>{ref_link}</code>"
+        f"{header}\n"
+        f"────────────────────────\n"
+        f"Приглашай друзей и получай запросы за активность и покупки:\n\n"
+        f"• <b>1 уровень</b> — <b>+3 запроса</b> за вход друга и <b>+5 запросов</b> за покупку\n"
+        f"• <b>2 уровень</b> — <b>+2 запроса</b> за покупку\n"
+        f"• <b>Друг</b> получает <b>+2 запроса</b> при зачёте реферала\n\n"
+        f"<i>Реферал засчитывается после траты дневного лимита.</i>\n\n"
+        f"🔗 <b>Твоя ссылка:</b>\n<code>{ref_link}</code>"
     )
-    await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+    photo = MESSAGES_PHOTOS.get("5")
+    if photo:
+        await m.answer_photo(photo, caption=text[:1024], parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+    else:
+        await m.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
 
 @dp.message(F.text == "📸 TikTok Задания")
 async def tiktok_menu(m: types.Message, state: FSMContext):
@@ -1118,7 +1350,10 @@ async def set_count_callback(callback: types.CallbackQuery, state: FSMContext):
         await callback.message.answer("✏️ Напиши, сколько ников сгенерировать (число):", reply_markup=types.ReplyKeyboardRemove())
         return await state.set_state(CountState.waiting_for_count)
     req = int(val); left = get_requests_left(user_id)
-    if left != -1 and req > left:
+
+
+
+if left != -1 and req > left:
         builder = InlineKeyboardBuilder(); builder.button(text="⚡ Докупить запросы", callback_data="topup_menu")
         return await callback.message.answer(f"⛔️ <b>Недостаточно запросов.</b>\n\nТы запросил <b>{req}</b>, а осталось <b>{left}</b>.", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
     length_mode = user_length_mode.get(user_id, "len_6_7"); wd = user_with_digits.get(user_id, False)
@@ -1265,14 +1500,16 @@ async def process_referral_purchase(user_id: int):
     if user_id not in referred_by: return
     lvl1_id = referred_by[user_id]
     user_extra_requests[lvl1_id] = user_extra_requests.get(lvl1_id, 0) + 5
-    if lvl1_id not in user_referral_stats: user_referral_stats[lvl1_id] = {"earned": 0}
-    user_referral_stats[lvl1_id]["earned"] += 5
+    if lvl1_id not in user_referral_stats or not isinstance(user_referral_stats[lvl1_id], dict):
+        user_referral_stats[lvl1_id] = {"earned": 0}
+    user_referral_stats[lvl1_id]["earned"] = user_referral_stats[lvl1_id].get("earned", 0) + 5
 
     if lvl1_id in referred_by:
         lvl2_id = referred_by[lvl1_id]
         user_extra_requests[lvl2_id] = user_extra_requests.get(lvl2_id, 0) + 2
-        if lvl2_id not in user_referral_stats: user_referral_stats[lvl2_id] = {"earned": 0}
-        user_referral_stats[lvl2_id]["earned"] += 2
+        if lvl2_id not in user_referral_stats or not isinstance(user_referral_stats[lvl2_id], dict):
+            user_referral_stats[lvl2_id] = {"earned": 0}
+        user_referral_stats[lvl2_id]["earned"] = user_referral_stats[lvl2_id].get("earned", 0) + 2
 
 @dp.callback_query(F.data == "buy_premium")
 async def buy_premium(callback: types.CallbackQuery):
@@ -1597,13 +1834,22 @@ async def skip_promo(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "adm_msg_menu")
 async def adm_msg_menu(callback: types.CallbackQuery):
-    await callback.message.answer("⚙️ <b>Редактор меню</b>\n\n/message 1 - Приветствие\n/message 2 - Оценка\n/message 3 - TikTok", parse_mode=ParseMode.HTML); await callback.answer()
+    await callback.message.answer(
+        "⚙️ <b>Редактор меню</b>\n\n"
+        "/message 1 - Приветствие\n"
+        "/message 2 - Оценка\n"
+        "/message 3 - TikTok\n"
+        "/message 4 - Профиль\n"
+        "/message 5 - Рефералы",
+        parse_mode=ParseMode.HTML
+    )
+    await callback.answer()
 
 @dp.message(Command("message"))
 async def edit_msg_choose(m: types.Message, state: FSMContext):
     if not is_admin_mode(m.from_user.id): return
     parts = m.text.split()
-    if len(parts) != 2 or parts[1] not in ["1", "2", "3"]: return await m.answer("Пример: /message 1")
+    if len(parts) != 2 or parts[1] not in ["1", "2", "3", "4", "5"]: return await m.answer("Пример: /message 1")
     await state.update_data(msg_key=parts[1]); await m.answer(f"Введи новый текст или отправь фото для меню {parts[1]}:"); await state.set_state(EditMsgState.waiting_for_text)
 
 @dp.message(EditMsgState.waiting_for_text, F.text)
