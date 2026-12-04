@@ -1350,10 +1350,7 @@ async def set_count_callback(callback: types.CallbackQuery, state: FSMContext):
         await callback.message.answer("✏️ Напиши, сколько ников сгенерировать (число):", reply_markup=types.ReplyKeyboardRemove())
         return await state.set_state(CountState.waiting_for_count)
     req = int(val); left = get_requests_left(user_id)
-
-
-
-if left != -1 and req > left:
+    if left != -1 and req > left:
         builder = InlineKeyboardBuilder(); builder.button(text="⚡ Докупить запросы", callback_data="topup_menu")
         return await callback.message.answer(f"⛔️ <b>Недостаточно запросов.</b>\n\nТы запросил <b>{req}</b>, а осталось <b>{left}</b>.", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
     length_mode = user_length_mode.get(user_id, "len_6_7"); wd = user_with_digits.get(user_id, False)
