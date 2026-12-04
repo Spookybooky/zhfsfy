@@ -1,4 +1,3 @@
-import asyncio
 import io
 import re
 import random
@@ -9,7 +8,6 @@ import json
 import base64
 import cipheron
 import aiohttp
-import llmf
 from datetime import datetime, date, timedelta
 from urllib.parse import quote
 from aiogram import Bot, Dispatcher, types, F
@@ -71,7 +69,9 @@ ADMIN_IDS = {6621617827, 8634623610, 7326365411}
 admin_test_mode = set()
 admin_user_mode = set()
 
-BANNED_USERS = {8649758177, 6621617827}
+# По умолчанию только 8649758177; 6621617827 убран
+DEFAULT_BANNED_USERS = {8649758177}
+BANNED_USERS = set(DEFAULT_BANNED_USERS)
 
 LOG_CHANNEL_ID = -1005650521549
 REQUIRED_CHANNELS = [-1003788328996, -1003790642266, -1006066788883]
@@ -85,6 +85,10 @@ user_daily_usage = {}
 user_extra_requests = {}
 user_premium = set()
 user_vip = set()
+# Временные статусы: {user_id: ISO_datetime_str} (если ключа нет, но есть в user_premium/user_vip — навсегда)
+user_premium_until = {}
+user_vip_until = {}
+
 user_referrals = {}
 referred_by = {}
 user_referrals_lvl2 = {}
@@ -117,6 +121,9 @@ all_accounts_data = {
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = "/data/limits.json"
 
+# Скрываем питомцев из главного меню на время
+ENABLE_PETS = False
+
 MAIN_MENU_BUTTONS = {
     "🚀 Сгенерировать",
     "⚖️ Оценка",
@@ -143,9 +150,14 @@ class PromoActivateState(StatesGroup):
     waiting_for_code = State()
 class PromoCreateState(StatesGroup):
     waiting_for_code = State()
+    waiting_for_reward_type = State()
     waiting_for_requests = State()
+    waiting_for_days = State()
     waiting_for_activations = State()
     waiting_for_channels = State()
+class GrantStatusState(StatesGroup):
+    waiting_for_user_id = State()
+    waiting_for_duration = State()
 class TikTokApproveState(StatesGroup): waiting_for_req_amount = State()
 class EditMsgState(StatesGroup): waiting_for_text = State()
 class EvalState(StatesGroup): waiting_for_username = State()
@@ -183,9 +195,11 @@ def _restore_sessions_b64(encoded: dict):
                 print(f"[!] Не удалось восстановить сессию {acc_name}: {e}")
 
 def _apply_state(data):
-    global user_premium, user_vip, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, user_referrals_lvl2, all_users, stats, account_checks, pending_referrals, BANNED_USERS, PROMOCODES, MESSAGES, MESSAGES_PHOTOS, user_referral_stats, registered_accounts, user_pets
+    global user_premium, user_vip, user_premium_until, user_vip_until, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, user_referrals_lvl2, all_users, stats, account_checks, pending_referrals, BANNED_USERS, PROMOCODES, MESSAGES, MESSAGES_PHOTOS, user_referral_stats, registered_accounts, user_pets
     user_premium = set(data.get("premium", []))
     user_vip = set(data.get("vip", []))
+    user_premium_until = {int(k): v for k, v in data.get("premium_until", {}).items()}
+    user_vip_until = {int(k): v for k, v in data.get("vip_until", {}).items()}
     user_extra_requests = {int(k): v for k, v in data.get("extra", {}).items()}
     raw_daily = data.get("daily", {})
     user_daily_usage = {int(k): v for k, v in raw_daily.items()}
@@ -200,7 +214,9 @@ def _apply_state(data):
     all_users = set(data.get("all_users", []))
     stats.update(data.get("stats", {}))
     if "checks" in data: account_checks.update(data["checks"])
-    if "banned" in data: BANNED_USERS = set(data["banned"])
+    if "banned" in data:
+        BANNED_USERS = set(int(x) for x in data["banned"])
+        BANNED_USERS.discard(6621617827)
     if "promocodes" in data: PROMOCODES = data["promocodes"]
     if "messages" in data: MESSAGES.update(data["messages"])
     if "messages_photos" in data: MESSAGES_PHOTOS.update(data["messages_photos"])
@@ -220,12 +236,15 @@ def load_state():
             _apply_state(json.loads(json_str))
             print("[+] Загружено из Base64!")
         except Exception as e: print(f"[!] Ошибка Base64: {e}")
+    BANNED_USERS.discard(6621617827)
 
 def save_state():
     try:
         os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
         data = {
             "premium": list(user_premium), "vip": list(user_vip),
+            "premium_until": {str(k): v for k, v in user_premium_until.items()},
+            "vip_until": {str(k): v for k, v in user_vip_until.items()},
             "extra": {str(k): v for k, v in user_extra_requests.items()},
             "daily": {str(k): v for k, v in user_daily_usage.items()},
             "prompts": {str(k): v for k, v in user_prompts.items()},
@@ -248,6 +267,8 @@ def save_state():
 def export_state_b64() -> str:
     data = {
         "premium": list(user_premium), "vip": list(user_vip),
+        "premium_until": {str(k): v for k, v in user_premium_until.items()},
+        "vip_until": {str(k): v for k, v in user_vip_until.items()},
         "extra": {str(k): v for k, v in user_extra_requests.items()},
         "daily": {str(k): v for k, v in user_daily_usage.items()},
         "prompts": {str(k): v for k, v in user_prompts.items()},
@@ -272,10 +293,81 @@ def calc_stars_for_requests(requests: int) -> int:
     raw = requests * MIN_STARS_PER_REQUEST
     return min(max(math.ceil(raw), 1), requests)
 
+def _check_and_cleanup_expirations(user_id: int):
+    now = datetime.now()
+    changed = False
+    if user_id in user_premium_until:
+        try:
+            exp = datetime.fromisoformat(user_premium_until[user_id])
+            if now >= exp:
+                user_premium_until.pop(user_id, None)
+                user_premium.discard(user_id)
+                changed = True
+        except Exception:
+            user_premium_until.pop(user_id, None)
+            changed = True
+    if user_id in user_vip_until:
+        try:
+            exp = datetime.fromisoformat(user_vip_until[user_id])
+            if now >= exp:
+                user_vip_until.pop(user_id, None)
+                user_vip.discard(user_id)
+                changed = True
+        except Exception:
+            user_vip_until.pop(user_id, None)
+            changed = True
+    if changed:
+        save_state()
+
+def grant_user_status(user_id: int, status_type: str, days: int | None):
+    """Выдаёт 'premium' или 'vip' на days дней (None или <= 0 — навсегда)."""
+    now = datetime.now()
+    if status_type == "premium":
+        user_premium.add(user_id)
+        if days and days > 0:
+            base = now
+            if user_id in user_premium_until:
+                try:
+                    cur = datetime.fromisoformat(user_premium_until[user_id])
+                    if cur > now:
+                        base = cur
+                except Exception:
+                    pass
+            user_premium_until[user_id] = (base + timedelta(days=days)).isoformat()
+        else:
+            user_premium_until.pop(user_id, None)
+    elif status_type == "vip":
+        user_vip.add(user_id)
+        user_premium.add(user_id)
+        if days and days > 0:
+            base = now
+            if user_id in user_vip_until:
+                try:
+                    cur = datetime.fromisoformat(user_vip_until[user_id])
+                    if cur > now:
+                        base = cur
+                except Exception:
+                    pass
+            new_exp = (base + timedelta(days=days)).isoformat()
+            user_vip_until[user_id] = new_exp
+            user_premium_until[user_id] = new_exp
+        else:
+            user_vip_until.pop(user_id, None)
+            user_premium_until.pop(user_id, None)
+    save_state()
+
+def has_active_premium(user_id: int) -> bool:
+    _check_and_cleanup_expirations(user_id)
+    return (user_id in user_premium) or (user_id in user_vip)
+
+def has_active_vip(user_id: int) -> bool:
+    _check_and_cleanup_expirations(user_id)
+    return user_id in user_vip
+
 def is_admin(user_id: int) -> bool: return user_id in ADMIN_IDS
 def is_admin_mode(user_id: int) -> bool: return is_admin(user_id) and user_id not in admin_user_mode
-def is_premium(user_id: int) -> bool: return user_id in user_premium or user_id in user_vip or is_admin_mode(user_id)
-def is_vip(user_id: int) -> bool: return user_id in user_vip or is_admin_mode(user_id)
+def is_premium(user_id: int) -> bool: return has_active_premium(user_id) or is_admin_mode(user_id)
+def is_vip(user_id: int) -> bool: return has_active_vip(user_id) or is_admin_mode(user_id)
 def is_banned(user_id: int) -> bool: return user_id in BANNED_USERS
 
 def get_daily_limit(user_id: int) -> int:
@@ -373,8 +465,12 @@ def get_sub_keyboard():
 def get_main_keyboard(user_id: int):
     builder = ReplyKeyboardBuilder()
     builder.row(KeyboardButton(text="🚀 Сгенерировать"), KeyboardButton(text="⚖️ Оценка"))
-    builder.row(KeyboardButton(text="🐾 Питомец @user"), KeyboardButton(text="👤 Профиль"))
-    builder.row(KeyboardButton(text="🎁 Рефералы"), KeyboardButton(text="📸 TikTok Задания"))
+    if ENABLE_PETS:
+        builder.row(KeyboardButton(text="🐾 Питомец @user"), KeyboardButton(text="👤 Профиль"))
+        builder.row(KeyboardButton(text="🎁 Рефералы"), KeyboardButton(text="📸 TikTok Задания"))
+    else:
+        builder.row(KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Рефералы"))
+        builder.row(KeyboardButton(text="📸 TikTok Задания"))
     builder.row(KeyboardButton(text="⚡ Купить запросы"), KeyboardButton(text="💎 Донат"))
     if is_admin_mode(user_id): builder.row(KeyboardButton(text="🛠 Админ-панель"))
     return builder.as_markup(resize_keyboard=True)
@@ -396,7 +492,10 @@ def get_pet_keyboard(has_pet: bool):
 
 def get_generate_keyboard(user_id: int):
     builder = InlineKeyboardBuilder()
-    builder.button(text="5 букв ✅" if is_premium(user_id) else "5 букв 🔒", callback_data="len_5")
+    # П.9: галочка только если у пользователя есть Premium или VIP
+    has_prem_or_vip = has_active_premium(user_id) or has_active_vip(user_id)
+    len5_label = "5 букв ✅" if has_prem_or_vip else "5 букв 🔒"
+    builder.button(text=len5_label, callback_data="len_5")
     builder.button(text="6-7 букв 🆓", callback_data="len_6_7")
     builder.button(text="10-12 букв 💎", callback_data="len_9_12")
     builder.adjust(1)
@@ -605,7 +704,7 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     score = max(1, min(10, score))
     return score, "\n".join(reasons)
 
-def _fit_font(draw: ImageDraw.ImageDraw, text: str, font_path: str | None, max_w: int, start_size: int, min_size: int = 24):
+def _fit_font(draw: ImageDraw.ImageDraw, text: str, font_path: str | None, max_w: int, start_size: int, min_size: int = 22):
     if not font_path or not os.path.exists(font_path):
         return ImageFont.load_default()
     size = start_size
@@ -614,57 +713,126 @@ def _fit_font(draw: ImageDraw.ImageDraw, text: str, font_path: str | None, max_w
         bbox = draw.textbbox((0, 0), text, font=font)
         if (bbox[2] - bbox[0]) <= max_w:
             return font
-        size -= 4
+        size -= 3
     return ImageFont.truetype(font_path, min_size)
+
+def _draw_star(draw: ImageDraw.ImageDraw, cx: float, cy: float, r_outer: float, r_inner: float, fill, outline=None):
+    pts = []
+    for i in range(10):
+        angle = math.radians(-90 + i * 36)
+        r = r_outer if i % 2 == 0 else r_inner
+        pts.append((cx + r * math.cos(angle), cy + r * math.sin(angle)))
+    draw.polygon(pts, fill=fill, outline=outline)
 
 def build_eval_card_image(username: str, score: int, gram_price: str) -> bytes | None:
     if not PIL_AVAILABLE:
         return None
     try:
+        # Высокое разрешение 1280x720 с плавным тёмным фоном, как на референсе
         w, h = 1280, 720
-        img = Image.new("RGB", (w, h), (12, 15, 24))
+        img = Image.new("RGBA", (w, h), (10, 11, 14, 255))
         draw = ImageDraw.Draw(img)
 
-        font_path = None
+        # Лёгкий радиальный блик по центру
+        glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(glow)
+        for rad in range(520, 0, -20):
+            alpha = int(18 * (1 - rad / 520))
+            gdraw.ellipse([w // 2 - rad, h // 2 - rad, w // 2 + rad, h // 2 + rad], fill=(45, 52, 68, alpha))
+        img = Image.alpha_composite(img, glow)
+        draw = ImageDraw.Draw(img)
+
+        font_bold = None
         for candidate in (
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         ):
             if os.path.exists(candidate):
-                font_path = candidate
+                font_bold = candidate
                 break
 
-        draw.rounded_rectangle([24, 24, w - 24, h - 24], radius=32, fill=(18, 22, 36), outline=(99, 102, 241), width=4)
-        draw.rounded_rectangle([24, 24, w - 24, 122], radius=32, fill=(30, 36, 58))
-        draw.rectangle([24, 90, w - 24, 122], fill=(30, 36, 58))
+        # Внешняя рамка со скруглёнными углами
+        draw.rounded_rectangle([24, 24, w - 24, h - 24], radius=44, fill=(17, 19, 24, 235), outline=(62, 66, 78, 255), width=3)
 
-        f_top = _fit_font(draw, "SPOOKYELITE // EVALUATION", font_path, 600, 36, 22)
-        f_tag = _fit_font(draw, "GRAM VALUATION", font_path, 360, 30, 20)
-        draw.text((56, 54), "SPOOKYELITE // EVALUATION", fill=(165, 180, 252), font=f_top)
-        tag_text = "GRAM VALUATION"
-        tb = draw.textbbox((0, 0), tag_text, font=f_tag)
-        draw.text((w - 56 - (tb[2] - tb[0]), 58), tag_text, fill=(125, 211, 252), font=f_tag)
+        # Левый верхний значок лупы с '@'
+        lx, ly, lr = 96, 92, 24
+        draw.ellipse([lx - lr, ly - lr, lx + lr, ly + lr], outline=(245, 247, 250, 255), width=6)
+        draw.line([lx + 16, ly + 16, lx + 34, ly + 34], fill=(245, 247, 250, 255), width=7)
+        f_at = _fit_font(draw, "@", font_bold, 30, 24, 14)
+        ab = draw.textbbox((0, 0), "@", font=f_at)
+        draw.text((lx - (ab[2] - ab[0]) / 2, ly - (ab[3] - ab[1]) / 2 - 2), "@", fill=(245, 247, 250, 255), font=f_at)
 
+        # Правая верхняя капсула RANK X/10
+        rank_text = f"RANK {score}/10"
+        f_rank = _fit_font(draw, rank_text, font_bold, 260, 32, 20)
+        rb = draw.textbbox((0, 0), rank_text, font=f_rank)
+        rw = (rb[2] - rb[0]) + 56
+        rh = 58
+        rx2 = w - 58
+        rx1 = rx2 - rw
+        ry1 = 62
+        ry2 = ry1 + rh
+        draw.rounded_rectangle([rx1, ry1, rx2, ry2], radius=rh // 2, fill=(28, 30, 36, 255), outline=(74, 78, 90, 255), width=2)
+        draw.text((rx1 + (rw - (rb[2] - rb[0])) / 2, ry1 + (rh - (rb[3] - rb[1])) / 2 - 3), rank_text, fill=(242, 244, 248, 255), font=f_rank)
+
+        # Центральный юзернейм крупно с мягкой тенью
         nick_display = f"@{username}"
-        f_nick = _fit_font(draw, nick_display, font_path, w - 120, 128, 48)
-        draw.text((56, 152), nick_display, fill=(255, 255, 255), font=f_nick)
+        f_nick = _fit_font(draw, nick_display, font_bold, w - 180, 118, 46)
+        nb = draw.textbbox((0, 0), nick_display, font=f_nick)
+        nw = nb[2] - nb[0]
+        nx = (w - nw) / 2
+        ny = 165
+        draw.text((nx + 4, ny + 6), nick_display, fill=(0, 0, 0, 170), font=f_nick)
+        draw.text((nx, ny), nick_display, fill=(255, 255, 255, 255), font=f_nick)
 
-        score_color = (74, 222, 128) if score >= 7 else ((250, 204, 21) if score >= 4 else (248, 113, 113))
-        draw.rounded_rectangle([56, 325, 616, 664], radius=28, fill=(24, 30, 48), outline=(71, 85, 105), width=3)
-        f_lbl = _fit_font(draw, "SCORE", font_path, 480, 42, 24)
-        f_score = _fit_font(draw, f"{score} / 10", font_path, 490, 96, 40)
-        draw.text((92, 362), "SCORE", fill=(148, 163, 184), font=f_lbl)
-        draw.text((92, 465), f"{score} / 10", fill=score_color, font=f_score)
+        # Горизонтальный градиентный разделитель под ником
+        line_y = 315
+        line_half = 260
+        for dx in range(-line_half, line_half + 1):
+            ratio = 1.0 - (abs(dx) / line_half) ** 1.6
+            alpha = int(210 * ratio)
+            if alpha > 0:
+                draw.line([(w // 2 + dx, line_y - 1), (w // 2 + dx, line_y + 1)], fill=(210, 215, 225, alpha))
 
+        # Центральная изумрудная капсула со стоимостью в GRAM
         price_display = f"{gram_price} GRAM"
-        draw.rounded_rectangle([664, 325, w - 56, 664], radius=28, fill=(24, 30, 48), outline=(71, 85, 105), width=3)
-        f_price = _fit_font(draw, price_display, font_path, 490, 86, 36)
-        draw.text((700, 362), "VALUE", fill=(148, 163, 184), font=f_lbl)
-        draw.text((700, 468), price_display, fill=(56, 189, 248), font=f_price)
+        f_price = _fit_font(draw, price_display, font_bold, 520, 68, 32)
+        pb = draw.textbbox((0, 0), price_display, font=f_price)
+        pw = max(320, (pb[2] - pb[0]) + 96)
+        ph = 112
+        px1 = (w - pw) / 2
+        py1 = 355
+        px2 = px1 + pw
+        py2 = py1 + ph
+        draw.rounded_rectangle([px1, py1, px2, py2], radius=ph // 2, fill=(14, 42, 33, 255), outline=(38, 128, 92, 255), width=3)
+        draw.text(
+            (px1 + (pw - (pb[2] - pb[0])) / 2, py1 + (ph - (pb[3] - pb[1])) / 2 - 4),
+            price_display,
+            fill=(46, 204, 138, 255),
+            font=f_price
+        )
 
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        return buf.getvalue()
+        # 5 звёзд рейтинга внизу по центру (заполняются пропорционально оценке из 10)
+        filled_stars = max(1, min(5, math.ceil(score / 2)))
+        star_spacing = 82
+        start_sx = w / 2 - 2 * star_spacing
+        sy = 545
+        for idx in range(5):
+            scx = start_sx + idx * star_spacing
+            if idx < filled_stars:
+                _draw_star(draw, scx, sy, 29, 13, fill=(250, 198, 45, 255))
+            else:
+                _draw_star(draw, scx, sy, 29, 13, fill=(46, 50, 60, 255))
+
+        # Нижний правый водяной знак бота
+        wm_text = "@spookyelitebot"
+        f_wm = _fit_font(draw, wm_text, font_bold, 360, 32, 20)
+        wb = draw.textbbox((0, 0), wm_text, font=f_wm)
+        draw.text((w - 56 - (wb[2] - wb[0]), h - 72), wm_text, fill=(165, 170, 182, 255), font=f_wm)
+
+        out = io.BytesIO()
+        img.convert("RGB").save(out, format="PNG")
+        return out.getvalue()
     except Exception:
         return None
 
@@ -1044,6 +1212,8 @@ async def generate_menu(m: types.Message, state: FSMContext):
 async def pet_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     await state.clear()
+    if not ENABLE_PETS:
+        return await m.answer("🐾 Раздел питомцев временно закрыт на обновление.", reply_markup=get_main_keyboard(m.from_user.id))
     user_id = m.from_user.id
     pet = user_pets.get(user_id)
     if not pet:
@@ -1063,6 +1233,8 @@ async def pet_menu(m: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "pet_set")
 async def pet_set_cb(callback: types.CallbackQuery, state: FSMContext):
     if is_banned(callback.from_user.id): return
+    if not ENABLE_PETS:
+        return await callback.answer("Раздел питомцев временно недоступен.", show_alert=True)
     await callback.message.answer("🐾 Напиши юзернейм питомца (от 5 символов, например: <code>@mypetnick</code> или /cancel):", parse_mode=ParseMode.HTML)
     await state.set_state(PetState.waiting_for_pet_username)
     await callback.answer()
@@ -1070,7 +1242,7 @@ async def pet_set_cb(callback: types.CallbackQuery, state: FSMContext):
 @dp.message(PetState.waiting_for_pet_username, F.text)
 async def pet_save_username(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
-    if m.text in MAIN_MENU_BUTTONS:
+    if m.text in MAIN_MENU_BUTTONS or not ENABLE_PETS:
         await state.clear()
         return
     if m.text.strip() == "/cancel":
@@ -1092,6 +1264,8 @@ async def pet_save_username(m: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "pet_check")
 async def pet_check_cb(callback: types.CallbackQuery):
     if is_banned(callback.from_user.id): return
+    if not ENABLE_PETS:
+        return await callback.answer("Раздел питомцев временно недоступен.", show_alert=True)
     pet = user_pets.get(callback.from_user.id)
     if not pet:
         return await callback.answer("Сначала заведи питомца!", show_alert=True)
@@ -1109,6 +1283,8 @@ async def pet_check_cb(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "pet_release")
 async def pet_release_cb(callback: types.CallbackQuery):
     if is_banned(callback.from_user.id): return
+    if not ENABLE_PETS:
+        return await callback.answer("Раздел питомцев временно недоступен.", show_alert=True)
     user_pets.pop(callback.from_user.id, None)
     save_state()
     await callback.message.edit_text(
@@ -1116,6 +1292,15 @@ async def pet_release_cb(callback: types.CallbackQuery):
         reply_markup=get_pet_keyboard(False)
     )
     await callback.answer()
+
+def _format_expiry_suffix(until_iso: str | None) -> str:
+    if not until_iso:
+        return " (навсегда)"
+    try:
+        dt = datetime.fromisoformat(until_iso)
+        return f" (до {dt.strftime('%d.%m.%Y %H:%M')})"
+    except Exception:
+        return ""
 
 @dp.message(F.text == "👤 Профиль")
 async def profile_menu(m: types.Message, state: FSMContext):
@@ -1125,16 +1310,17 @@ async def profile_menu(m: types.Message, state: FSMContext):
     await state.clear()
 
     user_id = m.from_user.id
+    _check_and_cleanup_expirations(user_id)
     left = get_requests_left(user_id)
     limit = get_daily_limit(user_id)
     used = get_daily_usage(user_id)
 
     if is_admin_mode(user_id):
         status = "🛠 Администратор"
-    elif is_vip(user_id):
-        status = "👑 VIP"
-    elif user_id in user_premium:
-        status = "💎 Premium"
+    elif has_active_vip(user_id):
+        status = f"👑 VIP{_format_expiry_suffix(user_vip_until.get(user_id))}"
+    elif has_active_premium(user_id):
+        status = f"💎 Premium{_format_expiry_suffix(user_premium_until.get(user_id))}"
     else:
         status = "🆓 Обычный пользователь"
 
@@ -1257,11 +1443,35 @@ async def buy_requests_msg(m: types.Message, state: FSMContext):
 async def donate_menu(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     await state.clear()
+    user_id = m.from_user.id
+    _check_and_cleanup_expirations(user_id)
+    has_prem = has_active_premium(user_id)
+    has_vip = has_active_vip(user_id)
+
     builder = InlineKeyboardBuilder()
-    builder.button(text="✅ Купить Premium — 30 ⭐", callback_data="buy_premium")
-    builder.button(text="👑 Купить VIP — 50 ⭐", callback_data="buy_vip")
+    builder.button(
+        text="✅ Купить Premium — 30 ⭐" if has_prem else "💎 Купить Premium — 30 ⭐",
+        callback_data="buy_premium"
+    )
+    builder.button(
+        text="✅ Купить VIP — 50 ⭐" if has_vip else "👑 Купить VIP — 50 ⭐",
+        callback_data="buy_vip"
+    )
     builder.adjust(1)
-    await m.answer("💎 <b>Донат и Подписки</b>\n\nPremium (30⭐): 15 запросов + 5 букв.\nVIP (50⭐): 20 запросов + удача.", parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
+
+    donate_text = (
+        "💎 <b>Донат и Привилегии</b>\n"
+        "────────────────────────\n"
+        "💎 <b>Premium — 30 ⭐</b>\n"
+        "• <b>15</b> ежедневных запросов вместо 10\n"
+        "• Доступ к генерации редких ников из <b>5 букв</b>\n"
+        "• Приоритетная обработка запросов\n\n"
+        "👑 <b>VIP — 50 ⭐</b>\n"
+        "• <b>20</b> ежедневных запросов каждые 20 часов\n"
+        "• Повышенный шанс на красивые и читаемые ники\n"
+        "• Все преимущества <b>Premium</b> включены"
+    )
+    await m.answer(donate_text, parse_mode=ParseMode.HTML, reply_markup=builder.as_markup())
 
 @dp.message(F.text == "⚖️ Оценка")
 async def eval_menu(m: types.Message, state: FSMContext):
@@ -1363,8 +1573,9 @@ async def set_count_callback(callback: types.CallbackQuery, state: FSMContext):
 async def handle_count_input(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     user_id = m.from_user.id
-    if not m.text.isdigit(): return await m.answer("⚠️ Напиши число.")
-    req = int(m.text); left = get_requests_left(user_id)
+    if not m.text or not m.text.strip().isdigit():
+        return await m.answer("⚠️ Напиши число.")
+    req = int(m.text.strip()); left = get_requests_left(user_id)
     if left != -1 and req > left:
         await m.answer("⛔️ Недостаточно запросов.", reply_markup=get_main_keyboard(user_id)); return await state.clear()
     length_mode = user_length_mode.get(user_id, "len_6_7"); wd = user_with_digits.get(user_id, False)
@@ -1389,13 +1600,15 @@ async def process_tiktok_group(user_id: int, message: types.Message, state: FSMC
             await bot.send_message(admin_id, f"📥 <b>Заявка от</b> {user_link} (ID: <code>{user_id}</code>)\n\nСначала задай количество, потом жми Разрешить в канале.", reply_markup=builder_ls.as_markup(), parse_mode=ParseMode.HTML)
             media_group = [InputMediaPhoto(media=m.photo[-1].file_id) for m in data["messages"] if m.photo]
             if media_group: await bot.send_media_group(admin_id, media=media_group)
-        except: pass
+        except Exception:
+            pass
     builder_ch = InlineKeyboardBuilder()
     builder_ch.button(text="✅ Разрешить", callback_data=f"approve_tk_{user_id}")
     builder_ch.button(text="❌ Отклонить", callback_data=f"reject_tk_{user_id}")
     try:
         await bot.send_message(LOG_CHANNEL_ID, "Получена новая заявка", reply_markup=builder_ch.as_markup(), parse_mode=ParseMode.HTML)
-    except: pass
+    except Exception:
+        pass
     await state.clear()
     await message.answer("✅ <b>Все скрины получены!</b> Ожидайте проверки.", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
 
@@ -1431,7 +1644,7 @@ async def _apply_tiktok_amount(m: types.Message, state: FSMContext, target_user:
         await m.answer(f"✅ Выдано <b>{amount}</b> запросов юзеру <code>{target_user}</code>.", parse_mode=ParseMode.HTML)
         try:
             await bot.send_message(target_user, f"🎉 <b>Заявка одобрена!</b>\n\nТебе начислено <b>+{amount} запросов</b>.", parse_mode=ParseMode.HTML)
-        except:
+        except Exception:
             pass
     else:
         await m.answer(f"✅ Сохранено. Юзеру <code>{target_user}</code> будет выдано <b>{amount}</b> запросов.", parse_mode=ParseMode.HTML)
@@ -1452,7 +1665,7 @@ async def setreq_amount(m: types.Message, state: FSMContext):
     apply_now = data.get("apply_immediately", fallback.get("apply_immediately", True))
     await _apply_tiktok_amount(m, state, int(target_user), int(m.text.strip()), apply_now)
 
-@dp.message(F.chat.type == "private", F.text.regexp(r"^\d+$"))
+@dp.message(StateFilter(None), F.chat.type == "private", F.text.regexp(r"^\d+$"))
 async def setreq_amount_fallback(m: types.Message, state: FSMContext):
     admin_id = m.from_user.id
     if not is_admin(admin_id) or admin_id not in pending_tiktok_approve:
@@ -1481,7 +1694,7 @@ async def approve_tk(callback: types.CallbackQuery):
         user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + amount
         stats["total_requests_issued"] += amount; save_state()
         try: await bot.send_message(user_id, f"🎉 <b>Заявка одобрена!</b>\n\nТебе начислено <b>+{amount} запросов</b>.", parse_mode=ParseMode.HTML)
-        except: pass
+        except Exception: pass
     await callback.answer("Одобрено!")
 
 @dp.callback_query(F.data.startswith("reject_tk_"))
@@ -1490,7 +1703,7 @@ async def reject_tk(callback: types.CallbackQuery):
     user_id = int(callback.data.split("_")[2])
     await callback.message.edit_text("Заявка отклонена")
     try: await bot.send_message(user_id, "❌ <b>Заявка отклонена.</b>", parse_mode=ParseMode.HTML)
-    except: pass
+    except Exception: pass
     await callback.answer("Отклонено!")
 
 async def process_referral_purchase(user_id: int):
@@ -1510,32 +1723,86 @@ async def process_referral_purchase(user_id: int):
 
 @dp.callback_query(F.data == "buy_premium")
 async def buy_premium(callback: types.CallbackQuery):
-    await bot.send_invoice(chat_id=callback.message.chat.id, title="💎 Premium", description="15 запросов в день", payload="premium_purchase", provider_token="", currency="XTR", prices=[LabeledPrice(label="Premium", amount=30)], start_parameter="premium")
+    user_id = callback.from_user.id
+    # П.10: запрет повторной покупки, если Premium или VIP уже куплены
+    if has_active_vip(user_id):
+        return await callback.answer("👑 У тебя уже активен VIP (включает все функции Premium)!", show_alert=True)
+    if has_active_premium(user_id):
+        return await callback.answer("✅ Premium уже куплен! Повторная покупка не требуется.", show_alert=True)
+
+    await bot.send_invoice(
+        chat_id=callback.message.chat.id,
+        title="💎 Premium — Spookyelite",
+        description="• 15 ежедневных запросов вместо 10\n• Генерация редких ников из 5 букв\n• Приоритетная обработка",
+        payload="premium_purchase",
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label="Premium", amount=30)],
+        start_parameter="premium"
+    )
     await callback.answer()
 
 @dp.callback_query(F.data == "buy_vip")
 async def buy_vip(callback: types.CallbackQuery):
-    await bot.send_invoice(chat_id=callback.message.chat.id, title="👑 VIP", description="20 запросов + удача", payload="vip_purchase", provider_token="", currency="XTR", prices=[LabeledPrice(label="VIP", amount=50)], start_parameter="vip")
+    user_id = callback.from_user.id
+    # П.10: запрет повторной покупки, если VIP уже куплен
+    if has_active_vip(user_id):
+        return await callback.answer("✅ VIP уже куплен! Повторная покупка не требуется.", show_alert=True)
+
+    await bot.send_invoice(
+        chat_id=callback.message.chat.id,
+        title="👑 VIP — Spookyelite",
+        description="• 20 ежедневных запросов\n• Повышенный шанс на красивые и читаемые ники\n• Все преимущества Premium",
+        payload="vip_purchase",
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label="VIP", amount=50)],
+        start_parameter="vip"
+    )
     await callback.answer()
 
 @dp.pre_checkout_query()
-async def process_pre_checkout(pre_checkout_q: types.PreCheckoutQuery): await pre_checkout_q.answer(ok=True)
+async def process_pre_checkout(pre_checkout_q: types.PreCheckoutQuery):
+    user_id = pre_checkout_q.from_user.id
+    payload = pre_checkout_q.invoice_payload
+    if payload == "premium_purchase" and (has_active_premium(user_id) or has_active_vip(user_id)):
+        return await pre_checkout_q.answer(ok=False, error_message="У тебя уже активна эта подписка!")
+    if payload == "vip_purchase" and has_active_vip(user_id):
+        return await pre_checkout_q.answer(ok=False, error_message="У тебя уже активен статус VIP!")
+    await pre_checkout_q.answer(ok=True)
 
 @dp.message(F.successful_payment)
 async def process_successful_payment(message: types.Message):
     if is_banned(message.from_user.id): return
     payload = message.successful_payment.invoice_payload; user_id = message.from_user.id
     if "premium" in payload:
-        user_premium.add(user_id); save_state()
+        grant_user_status(user_id, "premium", None)
+        stats["total_premiums_bought"] += 1
+        save_state()
         await process_referral_purchase(user_id)
-        await message.answer("💎 Premium активирован! 15 запросов в день.", reply_markup=get_main_keyboard(user_id))
+        await message.answer(
+            "💎 <b>Premium успешно активирован!</b>\n\n"
+            "• Лимит увеличен до <b>15 запросов</b>\n"
+            "• Открыта генерация ников из <b>5 букв</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=get_main_keyboard(user_id)
+        )
     elif "vip" in payload:
-        user_vip.add(user_id); user_premium.add(user_id); save_state()
+        grant_user_status(user_id, "vip", None)
+        stats["total_vips_bought"] += 1
+        save_state()
         await process_referral_purchase(user_id)
-        await message.answer("👑 VIP активирован! 20 запросов и удача.", reply_markup=get_main_keyboard(user_id))
+        await message.answer(
+            "👑 <b>VIP успешно активирован!</b>\n\n"
+            "• Лимит увеличен до <b>20 запросов</b>\n"
+            "• Повышенная удача при подборе редких ников\n"
+            "• Открыты все функции Premium",
+            parse_mode=ParseMode.HTML,
+            reply_markup=get_main_keyboard(user_id)
+        )
     elif payload.startswith("topup_"):
         try: requests = int(payload.replace("topup_", ""))
-        except: requests = 0
+        except Exception: requests = 0
         if requests > 0:
             user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + requests; save_state()
             await process_referral_purchase(user_id)
@@ -1561,6 +1828,8 @@ async def topup_custom(callback: types.CallbackQuery, state: FSMContext):
 @dp.message(TopupState.waiting_for_custom_amount)
 async def topup_custom_amount(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
+    if not m.text:
+        return await m.answer("⚠️ Напиши положительное число, например: 13")
     text = m.text.strip()
     if text == "/cancel":
         await state.clear()
@@ -1599,6 +1868,8 @@ async def show_admin_panel(m: types.Message, state: FSMContext):
         await state.clear()
     builder = InlineKeyboardBuilder()
     builder.button(text="⚙️ Приложение (аккаунты)", callback_data="adm_app")
+    builder.button(text="💎 Выдать Premium", callback_data="adm_grant_premium")
+    builder.button(text="👑 Выдать VIP", callback_data="adm_grant_vip")
     builder.button(text="📢 Рассылка", callback_data="adm_broadcast")
     builder.button(text="🚫 Бан / Разбан", callback_data="adm_ban_menu")
     builder.button(text="👤 Режим пользователя", callback_data="adm_user_mode")
@@ -1607,8 +1878,104 @@ async def show_admin_panel(m: types.Message, state: FSMContext):
     builder.button(text="🎁 Создать промокод", callback_data="adm_create_promo")
     builder.button(text="📝 Редактор меню", callback_data="adm_msg_menu")
     builder.button(text="💾 Экспорт Base64 (с сессиями)", callback_data="adm_export_b64")
-    builder.adjust(1)
+    builder.adjust(1, 2, 1, 1, 1, 1, 1, 1, 1, 1)
     await m.answer("🛠 <b>Админ-панель</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
+
+# --- ВЫДАЧА PREMIUM И VIP В АДМИН-ПАНЕЛИ ---
+@dp.callback_query(F.data.in_({"adm_grant_premium", "adm_grant_vip"}))
+async def adm_grant_status_start(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin_mode(callback.from_user.id): return await callback.answer()
+    status_type = "premium" if callback.data == "adm_grant_premium" else "vip"
+    label = "💎 Premium" if status_type == "premium" else "👑 VIP"
+    await state.update_data(grant_type=status_type)
+    await state.set_state(GrantStatusState.waiting_for_user_id)
+    await callback.message.answer(
+        f"{label} — <b>Этап 1 из 2</b>\n\nВведи <b>ID пользователя</b>, которому нужно выдать статус (или /cancel):",
+        parse_mode=ParseMode.HTML
+    )
+    await callback.answer()
+
+@dp.message(GrantStatusState.waiting_for_user_id)
+async def adm_grant_status_user(m: types.Message, state: FSMContext):
+    if not is_admin_mode(m.from_user.id): return
+    if not m.text:
+        return await m.answer("⚠️ Введи числовой ID пользователя (или /cancel):")
+    txt = m.text.strip()
+    if txt == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    if not txt.isdigit():
+        return await m.answer("⚠️ ID должен состоять из цифр. Попробуй ещё раз:")
+
+    target_id = int(txt)
+    data = await state.get_data()
+    status_type = data.get("grant_type", "premium")
+    label = "💎 Premium" if status_type == "premium" else "👑 VIP"
+    await state.update_data(grant_target_id=target_id)
+    await state.set_state(GrantStatusState.waiting_for_duration)
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="1 день", callback_data="grant_dur_1")
+    builder.button(text="3 дня", callback_data="grant_dur_3")
+    builder.button(text="7 дней", callback_data="grant_dur_7")
+    builder.button(text="30 дней", callback_data="grant_dur_30")
+    builder.button(text="♾ Навсегда", callback_data="grant_dur_0")
+    builder.adjust(2, 2, 1)
+
+    await m.answer(
+        f"{label} для <code>{target_id}</code> — <b>Этап 2 из 2</b>\n\n"
+        f"Выбери срок или отправь число дней сообщением (<code>0</code> — навсегда):",
+        parse_mode=ParseMode.HTML,
+        reply_markup=builder.as_markup()
+    )
+
+async def _finish_grant_status(chat_target, admin_id: int, state: FSMContext, days: int | None):
+    data = await state.get_data()
+    target_id = data.get("grant_target_id")
+    status_type = data.get("grant_type", "premium")
+    if not target_id:
+        await state.clear()
+        return
+    grant_user_status(target_id, status_type, days)
+    label = "💎 Premium" if status_type == "premium" else "👑 VIP"
+    dur_text = f"на <b>{days} дн.</b>" if (days and days > 0) else "<b>навсегда</b>"
+    await state.clear()
+
+    await bot.send_message(
+        admin_id,
+        f"✅ Пользователю <code>{target_id}</code> выдан {label} {dur_text}.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=get_main_keyboard(admin_id)
+    )
+    try:
+        await bot.send_message(
+            target_id,
+            f"🎉 Тебе выдан статус {label} {dur_text}!",
+            parse_mode=ParseMode.HTML
+        )
+    except Exception:
+        pass
+
+@dp.callback_query(GrantStatusState.waiting_for_duration, F.data.startswith("grant_dur_"))
+async def adm_grant_status_dur_cb(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin_mode(callback.from_user.id): return await callback.answer()
+    days = int(callback.data.replace("grant_dur_", ""))
+    await callback.answer()
+    await _finish_grant_status(callback.message, callback.from_user.id, state, days if days > 0 else None)
+
+@dp.message(GrantStatusState.waiting_for_duration)
+async def adm_grant_status_dur_msg(m: types.Message, state: FSMContext):
+    if not is_admin_mode(m.from_user.id): return
+    if not m.text:
+        return await m.answer("⚠️ Введи количество дней числом (или 0 для выдачи навсегда):")
+    txt = m.text.strip()
+    if txt == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    if not txt.isdigit():
+        return await m.answer("⚠️ Введи количество дней числом (например, 7 или 0 — навсегда):")
+    days = int(txt)
+    await _finish_grant_status(m, m.from_user.id, state, days if days > 0 else None)
 
 @dp.callback_query(F.data == "adm_export_b64")
 async def adm_export_b64(callback: types.CallbackQuery):
@@ -1678,6 +2045,7 @@ async def login_acc_start(callback: types.CallbackQuery, state: FSMContext):
 @dp.message(LoginAccState.waiting_for_phone)
 async def login_acc_phone(m: types.Message, state: FSMContext):
     if not is_admin_mode(m.from_user.id): return
+    if not m.text: return
     if m.text.strip() == "/cancel":
         await state.clear()
         return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
@@ -1700,6 +2068,7 @@ async def login_acc_phone(m: types.Message, state: FSMContext):
 @dp.message(LoginAccState.waiting_for_code)
 async def login_acc_code(m: types.Message, state: FSMContext):
     if not is_admin_mode(m.from_user.id): return
+    if not m.text: return
     if m.text.strip() == "/cancel":
         await state.clear()
         return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
@@ -1731,6 +2100,7 @@ async def login_acc_code(m: types.Message, state: FSMContext):
 @dp.message(LoginAccState.waiting_for_password)
 async def login_acc_password(m: types.Message, state: FSMContext):
     if not is_admin_mode(m.from_user.id): return
+    if not m.text: return
     entry = pending_login_clients.get(m.from_user.id)
     if not entry:
         await state.clear()
@@ -1747,55 +2117,187 @@ async def login_acc_password(m: types.Message, state: FSMContext):
     except Exception as e:
         await m.answer(f"❌ Неверный пароль: <code>{e}</code>", parse_mode=ParseMode.HTML)
 
+# --- СОЗДАНИЕ И АКТИВАЦИЯ ПРОМОКОДОВ (ЗАПРОСЫ / PREMIUM / VIP) ---
 @dp.callback_query(F.data == "adm_create_promo")
 async def adm_create_promo(callback: types.CallbackQuery, state: FSMContext):
     if not is_admin_mode(callback.from_user.id): return await callback.answer()
-    await callback.message.answer("Введи название промокода:"); await state.set_state(PromoCreateState.waiting_for_code); await callback.answer()
+    await callback.message.answer("🎁 Введи название промокода (или /cancel):")
+    await state.set_state(PromoCreateState.waiting_for_code)
+    await callback.answer()
 
 @dp.message(PromoCreateState.waiting_for_code)
 async def adm_promo_code(m: types.Message, state: FSMContext):
     if not is_admin_mode(m.from_user.id): return
-    if m.text.strip() == "/cancel": await state.clear(); return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
-    await state.update_data(code=m.text.strip().upper()); await m.answer("Сколько запросов дает?"); await state.set_state(PromoCreateState.waiting_for_requests)
+    if not m.text:
+        return await m.answer("⚠️ Введи название промокода текстом:")
+    txt = m.text.strip()
+    if txt == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    code = txt.upper()
+    await state.update_data(code=code)
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="⚡ Запросы", callback_data="promo_type_requests")
+    builder.button(text="💎 Premium", callback_data="promo_type_premium")
+    builder.button(text="👑 VIP", callback_data="promo_type_vip")
+    builder.adjust(1)
+
+    await state.set_state(PromoCreateState.waiting_for_reward_type)
+    await m.answer(
+        f"Промокод <code>{code}</code>.\nВыбери, что он будет выдавать:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=builder.as_markup()
+    )
+
+@dp.callback_query(PromoCreateState.waiting_for_reward_type, F.data.startswith("promo_type_"))
+async def adm_promo_reward_type(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin_mode(callback.from_user.id): return await callback.answer()
+    rtype = callback.data.replace("promo_type_", "")
+    await state.update_data(reward_type=rtype)
+    await callback.answer()
+    if rtype == "requests":
+        await state.set_state(PromoCreateState.waiting_for_requests)
+        await callback.message.answer("⚡ Сколько запросов даёт промокод? (введи число):")
+    else:
+        label = "💎 Premium" if rtype == "premium" else "👑 VIP"
+        await state.set_state(PromoCreateState.waiting_for_days)
+        await callback.message.answer(f"{label} — на сколько дней выдавать? (введи число дней, или <code>0</code> — навсегда):", parse_mode=ParseMode.HTML)
 
 @dp.message(PromoCreateState.waiting_for_requests)
 async def adm_promo_req(m: types.Message, state: FSMContext):
     if not is_admin_mode(m.from_user.id): return
-    if m.text.strip() == "/cancel": await state.clear(); return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
-    if not m.text.isdigit(): return await m.answer("Число.")
-    await state.update_data(req=int(m.text)); await m.answer("Сколько активаций?"); await state.set_state(PromoCreateState.waiting_for_activations)
+    if not m.text:
+        return await m.answer("⚠️ Введи количество запросов числом:")
+    txt = m.text.strip()
+    if txt == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    if not txt.isdigit() or int(txt) <= 0:
+        return await m.answer("⚠️ Введи положительное число:")
+    await state.update_data(req=int(txt), days=0)
+    await m.answer("🔢 Сколько активаций у промокода?")
+    await state.set_state(PromoCreateState.waiting_for_activations)
+
+@dp.message(PromoCreateState.waiting_for_days)
+async def adm_promo_days(m: types.Message, state: FSMContext):
+    if not is_admin_mode(m.from_user.id): return
+    if not m.text:
+        return await m.answer("⚠️ Введи число дней:")
+    txt = m.text.strip()
+    if txt == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    if not txt.isdigit():
+        return await m.answer("⚠️ Введи число дней (0 — навсегда):")
+    await state.update_data(days=int(txt), req=0)
+    await m.answer("🔢 Сколько активаций у промокода?")
+    await state.set_state(PromoCreateState.waiting_for_activations)
 
 @dp.message(PromoCreateState.waiting_for_activations)
 async def adm_promo_act(m: types.Message, state: FSMContext):
     if not is_admin_mode(m.from_user.id): return
-    if m.text.strip() == "/cancel": await state.clear(); return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
-    if not m.text.isdigit(): return await m.answer("Число.")
-    await state.update_data(act=int(m.text)); await m.answer("ID каналов через запятую (или skip):"); await state.set_state(PromoCreateState.waiting_for_channels)
+    if not m.text:
+        return await m.answer("⚠️ Введи количество активаций числом:")
+    txt = m.text.strip()
+    if txt == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    if not txt.isdigit() or int(txt) <= 0:
+        return await m.answer("⚠️ Введи положительное число:")
+    await state.update_data(act=int(txt))
+    await m.answer("📢 ID каналов для подписки через запятую (или <code>skip</code>):", parse_mode=ParseMode.HTML)
+    await state.set_state(PromoCreateState.waiting_for_channels)
 
 @dp.message(PromoCreateState.waiting_for_channels)
 async def adm_promo_channels(m: types.Message, state: FSMContext):
     if not is_admin_mode(m.from_user.id): return
-    if m.text.strip() == "/cancel": await state.clear(); return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    if not m.text:
+        return await m.answer("⚠️ Введи ID каналов через запятую или skip:")
+    txt = m.text.strip()
+    if txt == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
     data = await state.get_data()
-    channels = [] if m.text.lower() == "skip" else [int(c.strip()) for c in m.text.split(",")]
-    PROMOCODES[data["code"]] = {"req": data["req"], "activations": data["act"], "used_by": [], "channels": channels}
-    save_state(); await m.answer(f"✅ Промокод `{data['code']}` создан!", reply_markup=get_main_keyboard(m.from_user.id)); await state.clear()
+    if txt.lower() == "skip":
+        channels = []
+    else:
+        try:
+            channels = [int(c.strip()) for c in txt.split(",") if c.strip()]
+        except ValueError:
+            return await m.answer("⚠️ Некорректный ID канала. Введи числовые ID через запятую (например: <code>-1001234567890</code>) или <code>skip</code>:", parse_mode=ParseMode.HTML)
+
+    rtype = data.get("reward_type", "requests")
+    PROMOCODES[data["code"]] = {
+        "type": rtype,
+        "req": data.get("req", 0),
+        "days": data.get("days", 0),
+        "activations": data["act"],
+        "used_by": [],
+        "channels": channels
+    }
+    save_state()
+
+    if rtype == "requests":
+        reward_desc = f"+{data.get('req', 0)} запросов"
+    elif rtype == "premium":
+        d = data.get("days", 0)
+        reward_desc = f"💎 Premium ({f'{d} дн.' if d > 0 else 'навсегда'})"
+    else:
+        d = data.get("days", 0)
+        reward_desc = f"👑 VIP ({f'{d} дн.' if d > 0 else 'навсегда'})"
+
+    await m.answer(
+        f"✅ Промокод <code>{data['code']}</code> создан!\n"
+        f"Награда: <b>{reward_desc}</b>\n"
+        f"Активаций: <b>{data['act']}</b>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=get_main_keyboard(m.from_user.id)
+    )
+    await state.clear()
+
+def _apply_promo_reward(user_id: int, promo: dict) -> str:
+    ptype = promo.get("type", "requests")
+    if ptype == "premium":
+        days = int(promo.get("days", 0))
+        grant_user_status(user_id, "premium", days if days > 0 else None)
+        return f"💎 Статус <b>Premium</b> ({f'на {days} дн.' if days > 0 else 'навсегда'})"
+    elif ptype == "vip":
+        days = int(promo.get("days", 0))
+        grant_user_status(user_id, "vip", days if days > 0 else None)
+        return f"👑 Статус <b>VIP</b> ({f'на {days} дн.' if days > 0 else 'навсегда'})"
+    else:
+        req = int(promo.get("req", 0))
+        user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + req
+        save_state()
+        return f"<b>+{req} запросов</b>"
 
 @dp.message(PromoActivateState.waiting_for_code)
 async def promo_enter(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
-    if m.text.strip() == "/cancel": await state.clear(); return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    if not m.text:
+        return await m.answer("⚠️ Введи промокод текстом (или /cancel):")
+    if m.text.strip() == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
     code = m.text.strip().upper(); promo = PROMOCODES.get(code)
-    if not promo: await state.clear(); return await m.answer("❌ Промокод не найден.", reply_markup=get_main_keyboard(m.from_user.id))
-    if m.from_user.id in promo.get("used_by", []): await state.clear(); return await m.answer("❌ Уже использован.", reply_markup=get_main_keyboard(m.from_user.id))
-    if len(promo.get("used_by", [])) >= promo.get("activations", 0): await state.clear(); return await m.answer("❌ Лимит исчерпан.", reply_markup=get_main_keyboard(m.from_user.id))
+    if not promo:
+        await state.clear()
+        return await m.answer("❌ Промокод не найден.", reply_markup=get_main_keyboard(m.from_user.id))
+    if m.from_user.id in promo.get("used_by", []):
+        await state.clear()
+        return await m.answer("❌ Уже использован.", reply_markup=get_main_keyboard(m.from_user.id))
+    if len(promo.get("used_by", [])) >= promo.get("activations", 0):
+        await state.clear()
+        return await m.answer("❌ Лимит исчерпан.", reply_markup=get_main_keyboard(m.from_user.id))
     if promo.get("channels"):
         not_subbed = []
         for ch in promo["channels"]:
             try:
                 member = await bot.get_chat_member(ch, m.from_user.id)
                 if member.status in [ChatMemberStatus.LEFT, ChatMemberStatus.KICKED]: not_subbed.append(ch)
-            except: not_subbed.append(ch)
+            except Exception:
+                not_subbed.append(ch)
         if not_subbed:
             builder = InlineKeyboardBuilder()
             for ch in not_subbed: builder.button(text="📢 Подписаться", url=f"https://t.me/{str(ch).replace('-100', '')}")
@@ -1803,31 +2305,40 @@ async def promo_enter(m: types.Message, state: FSMContext):
             builder.button(text="⏭️ Пропустить", callback_data=f"skip_promo_{code}")
             builder.adjust(1); await m.answer("⚠️ Подпишись:", reply_markup=builder.as_markup()); await state.clear(); return
     promo.setdefault("used_by", []).append(m.from_user.id)
-    user_extra_requests[m.from_user.id] = user_extra_requests.get(m.from_user.id, 0) + promo["req"]; save_state()
-    await m.answer(f"🎉 Активирован! +{promo['req']} запросов.", reply_markup=get_main_keyboard(m.from_user.id)); await state.clear()
+    reward_text = _apply_promo_reward(m.from_user.id, promo)
+    save_state()
+    await m.answer(f"🎉 Промокод активирован! Начислено: {reward_text}.", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+    await state.clear()
 
 @dp.callback_query(F.data.startswith("check_promo_"))
 async def promo_check(callback: types.CallbackQuery):
     code = callback.data.replace("check_promo_", ""); promo = PROMOCODES.get(code)
     if not promo: return await callback.answer("Ошибка", show_alert=True)
+    if callback.from_user.id in promo.get("used_by", []): return await callback.answer("Уже использован", show_alert=True)
+    if len(promo.get("used_by", [])) >= promo.get("activations", 0): return await callback.answer("Лимит исчерпан", show_alert=True)
     not_subbed = []
     for ch in promo.get("channels", []):
         try:
             member = await bot.get_chat_member(ch, callback.from_user.id)
             if member.status in [ChatMemberStatus.LEFT, ChatMemberStatus.KICKED]: not_subbed.append(ch)
-        except: not_subbed.append(ch)
+        except Exception:
+            not_subbed.append(ch)
     if not_subbed: return await callback.answer("❌ Не подписан!", show_alert=True)
     promo.setdefault("used_by", []).append(callback.from_user.id)
-    user_extra_requests[callback.from_user.id] = user_extra_requests.get(callback.from_user.id, 0) + promo["req"]; save_state()
-    await callback.message.edit_text(f"🎉 Активирован! +{promo['req']} запросов."); await callback.answer()
+    reward_text = _apply_promo_reward(callback.from_user.id, promo)
+    save_state()
+    await callback.message.edit_text(f"🎉 Промокод активирован! Начислено: {reward_text}.", parse_mode=ParseMode.HTML); await callback.answer()
 
 @dp.callback_query(F.data.startswith("skip_promo_"))
 async def skip_promo(callback: types.CallbackQuery):
     code = callback.data.replace("skip_promo_", ""); promo = PROMOCODES.get(code)
     if not promo: return await callback.answer("Ошибка", show_alert=True)
+    if callback.from_user.id in promo.get("used_by", []): return await callback.answer("Уже использован", show_alert=True)
+    if len(promo.get("used_by", [])) >= promo.get("activations", 0): return await callback.answer("Лимит исчерпан", show_alert=True)
     promo.setdefault("used_by", []).append(callback.from_user.id)
-    user_extra_requests[callback.from_user.id] = user_extra_requests.get(callback.from_user.id, 0) + promo["req"]; save_state()
-    await callback.message.edit_text(f"🎉 Активирован! +{promo['req']} запросов."); await callback.answer()
+    reward_text = _apply_promo_reward(callback.from_user.id, promo)
+    save_state()
+    await callback.message.edit_text(f"🎉 Промокод активирован! Начислено: {reward_text}.", parse_mode=ParseMode.HTML); await callback.answer()
 
 @dp.callback_query(F.data == "adm_msg_menu")
 async def adm_msg_menu(callback: types.CallbackQuery):
@@ -1861,32 +2372,62 @@ async def edit_msg_photo(m: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "adm_ban_menu")
 async def adm_ban_menu(callback: types.CallbackQuery):
-    builder = InlineKeyboardBuilder(); builder.button(text="🚫 Забанить", callback_data="adm_ban_user"); builder.button(text="✅ Разбанить", callback_data="adm_unban_user"); builder.adjust(1)
-    await callback.message.answer("Выбери действие:", reply_markup=builder.as_markup()); await callback.answer()
+    banned_list_str = ", ".join(str(uid) for uid in sorted(BANNED_USERS)) or "пусто"
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🚫 Забанить", callback_data="adm_ban_user")
+    builder.button(text="✅ Разбанить", callback_data="adm_unban_user")
+    builder.adjust(1)
+    await callback.message.answer(
+        f"🚫 <b>Управление банами</b>\n\nСейчас в бане: <code>{banned_list_str}</code>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=builder.as_markup()
+    )
+    await callback.answer()
 
 @dp.callback_query(F.data == "adm_ban_user")
 async def adm_ban_start(callback: types.CallbackQuery, state: FSMContext):
-    await callback.message.answer("Введи ID:"); await state.set_state(BanState.waiting_for_ban_id); await callback.answer()
+    await callback.message.answer("Введи ID для бана:")
+    await state.set_state(BanState.waiting_for_ban_id)
+    await callback.answer()
 
 @dp.message(BanState.waiting_for_ban_id)
 async def adm_ban_process(m: types.Message, state: FSMContext):
+    if not is_admin_mode(m.from_user.id): return
+    if not m.text:
+        return await m.answer("ID числом.")
     try:
-        BANNED_USERS.add(int(m.text.strip())); save_state()
-        await m.answer("✅ Забанен.", reply_markup=get_main_keyboard(m.from_user.id))
-    except: await m.answer("ID числом.")
+        tid = int(m.text.strip())
+        if tid in ADMIN_IDS:
+            await m.answer("❌ Нельзя забанить администратора.", reply_markup=get_main_keyboard(m.from_user.id))
+        else:
+            BANNED_USERS.add(tid)
+            save_state()
+            await m.answer(f"✅ Пользователь <code>{tid}</code> добавлен в бан-лист.", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+    except Exception:
+        await m.answer("ID числом.")
     await state.clear()
 
 @dp.callback_query(F.data == "adm_unban_user")
 async def adm_unban_start(callback: types.CallbackQuery, state: FSMContext):
-    await callback.message.answer("Введи ID:"); await state.set_state(UnbanState.waiting_for_unban_id); await callback.answer()
+    await callback.message.answer("Введи ID для разбана:")
+    await state.set_state(UnbanState.waiting_for_unban_id)
+    await callback.answer()
 
 @dp.message(UnbanState.waiting_for_unban_id)
 async def adm_unban_process(m: types.Message, state: FSMContext):
+    if not is_admin_mode(m.from_user.id): return
+    if not m.text:
+        return await m.answer("ID числом.")
     try:
         tid = int(m.text.strip())
-        if tid in BANNED_USERS: BANNED_USERS.remove(tid); save_state(); await m.answer("✅ Разбанен.", reply_markup=get_main_keyboard(m.from_user.id))
-        else: await m.answer("Не в бан-листе.")
-    except: await m.answer("ID числом.")
+        if tid in BANNED_USERS:
+            BANNED_USERS.remove(tid)
+            save_state()
+            await m.answer(f"✅ Пользователь <code>{tid}</code> убран из бан-листа.", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+        else:
+            await m.answer("Не в бан-листе.", reply_markup=get_main_keyboard(m.from_user.id))
+    except Exception:
+        await m.answer("ID числом.")
     await state.clear()
 
 @dp.callback_query(F.data == "adm_user_mode")
@@ -1914,7 +2455,7 @@ async def adm_broadcast_send(m: types.Message, state: FSMContext):
     for uid in all_users:
         if is_banned(uid): continue
         try: await m.copy_to(uid); s += 1; await asyncio.sleep(0.05)
-        except: f += 1
+        except Exception: f += 1
     await status.edit_text(f"✅ Успешно: {s}, Ошибок: {f}")
 
 @dp.callback_query(F.data == "adm_toggle_fake")
