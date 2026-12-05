@@ -321,7 +321,6 @@ def _check_and_cleanup_expirations(user_id: int):
         save_state()
 
 def grant_user_status(user_id: int, status_type: str, days: int | None):
-    """Выдаёт 'premium' или 'vip' на days дней (None или <= 0 — навсегда)."""
     now = datetime.now()
     if status_type == "premium":
         user_premium.add(user_id)
@@ -401,7 +400,6 @@ async def _reward_pending_referral_if_ready(user_id: int, force: bool = False):
     if isinstance(lvl1_list, list) and user_id not in lvl1_list:
         lvl1_list.append(user_id)
     user_extra_requests[ref_id] = user_extra_requests.get(ref_id, 0) + 3
-    user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + 2
     if ref_id not in user_referral_stats or not isinstance(user_referral_stats[ref_id], dict):
         user_referral_stats[ref_id] = {"earned": 0}
     user_referral_stats[ref_id]["earned"] = user_referral_stats[ref_id].get("earned", 0) + 3
@@ -415,14 +413,6 @@ async def _reward_pending_referral_if_ready(user_id: int, force: bool = False):
         await bot.send_message(
             ref_id,
             "🎉 <b>Реферал засчитан!</b>\n\nТебе начислено <b>+3 запроса</b> за приглашённого друга.",
-            parse_mode=ParseMode.HTML
-        )
-    except Exception:
-        pass
-    try:
-        await bot.send_message(
-            user_id,
-            "🎁 <b>Реферальный бонус!</b>\n\nТебе начислено <b>+2 запроса</b> за переход по реферальной ссылке.",
             parse_mode=ParseMode.HTML
         )
     except Exception:
@@ -493,7 +483,6 @@ def get_pet_keyboard(has_pet: bool):
 
 def get_generate_keyboard(user_id: int):
     builder = InlineKeyboardBuilder()
-    # П.9: галочка только если у пользователя есть Premium или VIP
     has_prem_or_vip = has_active_premium(user_id) or has_active_vip(user_id)
     len5_label = "5 букв ✅" if has_prem_or_vip else "5 букв 🔒"
     builder.button(text=len5_label, callback_data="len_5")
@@ -705,7 +694,7 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     score = max(1, min(10, score))
     return score, "\n".join(reasons)
 
-def _fit_font(draw: ImageDraw.ImageDraw, text: str, font_path: str | None, max_w: int, start_size: int, min_size: int = 22):
+def _fit_font(draw: ImageDraw.ImageDraw, text: str, font_path: str | None, max_w: int, start_size: int, min_size: int = 34):
     if not font_path or not os.path.exists(font_path):
         return ImageFont.load_default()
     size = start_size
@@ -714,7 +703,7 @@ def _fit_font(draw: ImageDraw.ImageDraw, text: str, font_path: str | None, max_w
         bbox = draw.textbbox((0, 0), text, font=font)
         if (bbox[2] - bbox[0]) <= max_w:
             return font
-        size -= 3
+        size -= 4
     return ImageFont.truetype(font_path, min_size)
 
 def _draw_star(draw: ImageDraw.ImageDraw, cx: float, cy: float, r_outer: float, r_inner: float, fill, outline=None):
@@ -729,17 +718,15 @@ def build_eval_card_image(username: str, score: int, gram_price: str) -> bytes |
     if not PIL_AVAILABLE:
         return None
     try:
-        # Высокое разрешение 1280x720 с плавным тёмным фоном, как на референсе
-        w, h = 1280, 720
-        img = Image.new("RGBA", (w, h), (10, 11, 14, 255))
+        w, h = 1080, 1080
+        img = Image.new("RGBA", (w, h), (11, 13, 18, 255))
         draw = ImageDraw.Draw(img)
 
-        # Лёгкий радиальный блик по центру
         glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         gdraw = ImageDraw.Draw(glow)
-        for rad in range(520, 0, -20):
-            alpha = int(18 * (1 - rad / 520))
-            gdraw.ellipse([w // 2 - rad, h // 2 - rad, w // 2 + rad, h // 2 + rad], fill=(45, 52, 68, alpha))
+        for rad in range(480, 0, -24):
+            alpha = int(22 * (1 - rad / 480))
+            gdraw.ellipse([w // 2 - rad, h // 2 - rad, w // 2 + rad, h // 2 + rad], fill=(48, 92, 74, alpha))
         img = Image.alpha_composite(img, glow)
         draw = ImageDraw.Draw(img)
 
@@ -752,84 +739,67 @@ def build_eval_card_image(username: str, score: int, gram_price: str) -> bytes |
                 font_bold = candidate
                 break
 
-        # Внешняя рамка со скруглёнными углами
-        draw.rounded_rectangle([24, 24, w - 24, h - 24], radius=44, fill=(17, 19, 24, 235), outline=(62, 66, 78, 255), width=3)
+        draw.rounded_rectangle([24, 24, w - 24, h - 24], radius=48, fill=(18, 21, 28, 245), outline=(72, 78, 92, 255), width=4)
 
-        # Левый верхний значок лупы с '@'
-        lx, ly, lr = 96, 92, 24
-        draw.ellipse([lx - lr, ly - lr, lx + lr, ly + lr], outline=(245, 247, 250, 255), width=6)
-        draw.line([lx + 16, ly + 16, lx + 34, ly + 34], fill=(245, 247, 250, 255), width=7)
-        f_at = _fit_font(draw, "@", font_bold, 30, 24, 14)
-        ab = draw.textbbox((0, 0), "@", font=f_at)
-        draw.text((lx - (ab[2] - ab[0]) / 2, ly - (ab[3] - ab[1]) / 2 - 2), "@", fill=(245, 247, 250, 255), font=f_at)
+        top_title = "ОЦЕНКА НИКА"
+        f_top = _fit_font(draw, top_title, font_bold, 500, 44, 34)
+        draw.text((64, 62), top_title, fill=(165, 174, 190, 255), font=f_top)
 
-        # Правая верхняя капсула RANK X/10
-        rank_text = f"RANK {score}/10"
-        f_rank = _fit_font(draw, rank_text, font_bold, 260, 32, 20)
+        rank_text = f"{score}/10"
+        f_rank = _fit_font(draw, rank_text, font_bold, 280, 56, 38)
         rb = draw.textbbox((0, 0), rank_text, font=f_rank)
-        rw = (rb[2] - rb[0]) + 56
-        rh = 58
-        rx2 = w - 58
+        rw = (rb[2] - rb[0]) + 68
+        rh = 84
+        rx2 = w - 56
         rx1 = rx2 - rw
-        ry1 = 62
+        ry1 = 48
         ry2 = ry1 + rh
-        draw.rounded_rectangle([rx1, ry1, rx2, ry2], radius=rh // 2, fill=(28, 30, 36, 255), outline=(74, 78, 90, 255), width=2)
-        draw.text((rx1 + (rw - (rb[2] - rb[0])) / 2, ry1 + (rh - (rb[3] - rb[1])) / 2 - 3), rank_text, fill=(242, 244, 248, 255), font=f_rank)
+        draw.rounded_rectangle([rx1, ry1, rx2, ry2], radius=rh // 2, fill=(32, 37, 48, 255), outline=(250, 198, 45, 255), width=3)
+        draw.text((rx1 + (rw - (rb[2] - rb[0])) / 2, ry1 + (rh - (rb[3] - rb[1])) / 2 - 4), rank_text, fill=(255, 224, 92, 255), font=f_rank)
 
-        # Центральный юзернейм крупно с мягкой тенью
         nick_display = f"@{username}"
-        f_nick = _fit_font(draw, nick_display, font_bold, w - 180, 118, 46)
+        f_nick = _fit_font(draw, nick_display, font_bold, w - 120, 156, 68)
         nb = draw.textbbox((0, 0), nick_display, font=f_nick)
         nw = nb[2] - nb[0]
         nx = (w - nw) / 2
-        ny = 165
-        draw.text((nx + 4, ny + 6), nick_display, fill=(0, 0, 0, 170), font=f_nick)
+        ny = 185
+        draw.text((nx + 5, ny + 7), nick_display, fill=(0, 0, 0, 190), font=f_nick)
         draw.text((nx, ny), nick_display, fill=(255, 255, 255, 255), font=f_nick)
 
-        # Горизонтальный градиентный разделитель под ником
-        line_y = 315
-        line_half = 260
-        for dx in range(-line_half, line_half + 1):
-            ratio = 1.0 - (abs(dx) / line_half) ** 1.6
-            alpha = int(210 * ratio)
-            if alpha > 0:
-                draw.line([(w // 2 + dx, line_y - 1), (w // 2 + dx, line_y + 1)], fill=(210, 215, 225, alpha))
+        draw.rounded_rectangle([140, 385, w - 140, 393], radius=4, fill=(85, 95, 115, 220))
 
-        # Центральная изумрудная капсула со стоимостью в GRAM
         price_display = f"{gram_price} GRAM"
-        f_price = _fit_font(draw, price_display, font_bold, 520, 68, 32)
+        f_price = _fit_font(draw, price_display, font_bold, w - 160, 104, 52)
         pb = draw.textbbox((0, 0), price_display, font=f_price)
-        pw = max(320, (pb[2] - pb[0]) + 96)
-        ph = 112
+        pw = max(520, (pb[2] - pb[0]) + 120)
+        ph = 156
         px1 = (w - pw) / 2
-        py1 = 355
+        py1 = 440
         px2 = px1 + pw
         py2 = py1 + ph
-        draw.rounded_rectangle([px1, py1, px2, py2], radius=ph // 2, fill=(14, 42, 33, 255), outline=(38, 128, 92, 255), width=3)
+        draw.rounded_rectangle([px1, py1, px2, py2], radius=ph // 2, fill=(15, 52, 40, 255), outline=(46, 204, 138, 255), width=4)
         draw.text(
-            (px1 + (pw - (pb[2] - pb[0])) / 2, py1 + (ph - (pb[3] - pb[1])) / 2 - 4),
+            (px1 + (pw - (pb[2] - pb[0])) / 2, py1 + (ph - (pb[3] - pb[1])) / 2 - 6),
             price_display,
-            fill=(46, 204, 138, 255),
+            fill=(62, 226, 156, 255),
             font=f_price
         )
 
-        # 5 звёзд рейтинга внизу по центру (заполняются пропорционально оценке из 10)
         filled_stars = max(1, min(5, math.ceil(score / 2)))
-        star_spacing = 82
+        star_spacing = 145
         start_sx = w / 2 - 2 * star_spacing
-        sy = 545
+        sy = 685
         for idx in range(5):
             scx = start_sx + idx * star_spacing
             if idx < filled_stars:
-                _draw_star(draw, scx, sy, 29, 13, fill=(250, 198, 45, 255))
+                _draw_star(draw, scx, sy, 52, 23, fill=(250, 198, 45, 255))
             else:
-                _draw_star(draw, scx, sy, 29, 13, fill=(46, 50, 60, 255))
+                _draw_star(draw, scx, sy, 52, 23, fill=(44, 49, 60, 255))
 
-        # Нижний правый водяной знак бота
-        wm_text = "@spookyelitebot"
-        f_wm = _fit_font(draw, wm_text, font_bold, 360, 32, 20)
-        wb = draw.textbbox((0, 0), wm_text, font=f_wm)
-        draw.text((w - 56 - (wb[2] - wb[0]), h - 72), wm_text, fill=(165, 170, 182, 255), font=f_wm)
+        info_text = f"{len(username)} симв.  •  @spookyelitebot"
+        f_info = _fit_font(draw, info_text, font_bold, w - 120, 48, 34)
+        ib = draw.textbbox((0, 0), info_text, font=f_info)
+        draw.text(((w - (ib[2] - ib[0])) / 2, 835), info_text, fill=(205, 212, 226, 255), font=f_info)
 
         out = io.BytesIO()
         img.convert("RGB").save(out, format="PNG")
@@ -1174,7 +1144,15 @@ async def start(m: types.Message, state: FSMContext):
         if ref_id and ref_id != user_id and (is_new or user_id in ADMIN_IDS):
             referred_by[user_id] = ref_id
             pending_referrals[user_id] = ref_id
+            user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + 2
             save_state()
+            try:
+                await m.answer(
+                    "🎁 <b>Реферальный бонус!</b>\n\nТебе начислено <b>+2 запроса</b> за переход по реферальной ссылке.",
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception:
+                pass
             try:
                 await bot.send_message(
                     ref_id,
@@ -1200,8 +1178,6 @@ async def check_sub_callback(callback: types.CallbackQuery):
     await callback.message.delete()
     await callback.message.answer("✅ <b>Подписка подтверждена!</b>", reply_markup=get_main_keyboard(user_id), parse_mode=ParseMode.HTML)
     await callback.answer()
-
-# --- ГЛАВНЫЕ КНОПКИ ---
 
 @dp.message(F.text == "🚀 Сгенерировать")
 async def generate_menu(m: types.Message, state: FSMContext):
@@ -1383,9 +1359,9 @@ async def referrals_menu(m: types.Message, state: FSMContext):
         f"{header}\n"
         f"────────────────────────\n"
         f"Приглашай друзей и получай запросы за активность и покупки:\n\n"
-        f"• <b>1 уровень</b> — <b>+3 запроса</b> за вход друга и <b>+5 запросов</b> за покупку\n"
+        f"• <b>1 уровень</b> — <b>+3 запроса</b> за зачёт друга и <b>+5 запросов</b> за покупку\n"
         f"• <b>2 уровень</b> — <b>+2 запроса</b> за покупку\n"
-        f"• <b>Друг</b> получает <b>+2 запроса</b> при зачёте реферала\n\n"
+        f"• <b>Друг</b> получает <b>+2 запроса</b> сразу при переходе по ссылке\n\n"
         f"<i>Реферал засчитывается после траты дневного лимита.</i>\n\n"
         f"🔗 <b>Твоя ссылка:</b>\n<code>{ref_link}</code>"
     )
@@ -1487,8 +1463,6 @@ async def eval_again_callback(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer(MESSAGES.get("2", "Напиши ник (от 5 символов) для оценки."), parse_mode=ParseMode.HTML)
     await state.set_state(EvalState.waiting_for_username)
     await callback.answer()
-
-# --- ОСТАЛЬНЫЕ ХЕНДЛЕРЫ ---
 
 @dp.message(EvalState.waiting_for_username, F.text)
 async def eval_process(m: types.Message, state: FSMContext):
@@ -1721,11 +1695,11 @@ async def process_referral_purchase(user_id: int):
         if lvl2_id not in user_referral_stats or not isinstance(user_referral_stats[lvl2_id], dict):
             user_referral_stats[lvl2_id] = {"earned": 0}
         user_referral_stats[lvl2_id]["earned"] = user_referral_stats[lvl2_id].get("earned", 0) + 2
+    save_state()
 
 @dp.callback_query(F.data == "buy_premium")
 async def buy_premium(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    # П.10: запрет повторной покупки, если Premium или VIP уже куплены
     if has_active_vip(user_id):
         return await callback.answer("👑 У тебя уже активен VIP (включает все функции Premium)!", show_alert=True)
     if has_active_premium(user_id):
@@ -1738,7 +1712,7 @@ async def buy_premium(callback: types.CallbackQuery):
         payload="premium_purchase",
         provider_token="",
         currency="XTR",
-        prices=[LabeledPrice(label="Premium", amount=30)],
+        prices=[LabeledPrice(label="Premium", amount=PREMIUM_PRICE_STARS)],
         start_parameter="premium"
     )
     await callback.answer()
@@ -1746,7 +1720,6 @@ async def buy_premium(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "buy_vip")
 async def buy_vip(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    # П.10: запрет повторной покупки, если VIP уже куплен
     if has_active_vip(user_id):
         return await callback.answer("✅ VIP уже куплен! Повторная покупка не требуется.", show_alert=True)
 
@@ -1757,7 +1730,7 @@ async def buy_vip(callback: types.CallbackQuery):
         payload="vip_purchase",
         provider_token="",
         currency="XTR",
-        prices=[LabeledPrice(label="VIP", amount=50)],
+        prices=[LabeledPrice(label="VIP", amount=VIP_PRICE_STARS)],
         start_parameter="vip"
     )
     await callback.answer()
@@ -1775,8 +1748,9 @@ async def process_pre_checkout(pre_checkout_q: types.PreCheckoutQuery):
 @dp.message(F.successful_payment)
 async def process_successful_payment(message: types.Message):
     if is_banned(message.from_user.id): return
-    payload = message.successful_payment.invoice_payload; user_id = message.from_user.id
-    if "premium" in payload:
+    payload = message.successful_payment.invoice_payload
+    user_id = message.from_user.id
+    if payload == "premium_purchase":
         grant_user_status(user_id, "premium", None)
         stats["total_premiums_bought"] += 1
         save_state()
@@ -1788,7 +1762,7 @@ async def process_successful_payment(message: types.Message):
             parse_mode=ParseMode.HTML,
             reply_markup=get_main_keyboard(user_id)
         )
-    elif "vip" in payload:
+    elif payload == "vip_purchase":
         grant_user_status(user_id, "vip", None)
         stats["total_vips_bought"] += 1
         save_state()
@@ -1861,7 +1835,6 @@ async def balance_cmd(m: types.Message):
     except Exception as e:
         await m.answer(f"❌ Ошибка получения баланса: {e}")
 
-# --- АДМИН-ПАНЕЛЬ И ВХОД В АККАУНТЫ ---
 @dp.message(F.text == "🛠 Админ-панель")
 async def show_admin_panel(m: types.Message, state: FSMContext):
     if not is_admin_mode(m.from_user.id): return
@@ -1882,7 +1855,6 @@ async def show_admin_panel(m: types.Message, state: FSMContext):
     builder.adjust(1, 2, 1, 1, 1, 1, 1, 1, 1, 1)
     await m.answer("🛠 <b>Админ-панель</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
 
-# --- ВЫДАЧА PREMIUM И VIP В АДМИН-ПАНЕЛИ ---
 @dp.callback_query(F.data.in_({"adm_grant_premium", "adm_grant_vip"}))
 async def adm_grant_status_start(callback: types.CallbackQuery, state: FSMContext):
     if not is_admin_mode(callback.from_user.id): return await callback.answer()
@@ -2009,8 +1981,25 @@ async def adm_app(callback: types.CallbackQuery):
 async def set_app_callback(callback: types.CallbackQuery):
     if not is_admin_mode(callback.from_user.id): return await callback.answer()
     app_name = callback.data.replace("set_app_", "")
+    if app_name not in all_accounts_data:
+        return await callback.answer("Аккаунт не найден.", show_alert=True)
     user_selected_app[callback.from_user.id] = app_name
-    await callback.message.edit_text(f"✅ Выбран {app_name}")
+    connected_client = await get_client(app_name, message=None, allow_qr=False)
+    disp_name = all_accounts_data[app_name].get("NAME", app_name)
+    if connected_client is not None or app_name in registered_accounts:
+        await callback.message.edit_text(
+            f"✅ Выбран аккаунт <b>{disp_name}</b> (<code>{app_name}</code>) — подключён.",
+            parse_mode=ParseMode.HTML
+        )
+    else:
+        await callback.message.edit_text(
+            f"⚠️ Выбран аккаунт <b>{disp_name}</b> (<code>{app_name}</code>), но он <b>не подключён</b>.\n\n"
+            f"<b>Как зарегистрировать аккаунт:</b>\n"
+            f"1. Открой раздел <b>⚙️ Приложение (аккаунты)</b>.\n"
+            f"2. Нажми <b>🔑 По коду: {app_name}</b> (введи номер телефона, код из Telegram и при необходимости 2FA-пароль) "
+            f"либо <b>📷 QR: {app_name}</b> и отсканируй QR-код в Telegram.",
+            parse_mode=ParseMode.HTML
+        )
     await callback.answer()
 
 @dp.callback_query(F.data.startswith("qr_acc_"))
@@ -2118,7 +2107,6 @@ async def login_acc_password(m: types.Message, state: FSMContext):
     except Exception as e:
         await m.answer(f"❌ Неверный пароль: <code>{e}</code>", parse_mode=ParseMode.HTML)
 
-# --- СОЗДАНИЕ И АКТИВАЦИЯ ПРОМОКОДОВ (ЗАПРОСЫ / PREMIUM / VIP) ---
 @dp.callback_query(F.data == "adm_create_promo")
 async def adm_create_promo(callback: types.CallbackQuery, state: FSMContext):
     if not is_admin_mode(callback.from_user.id): return await callback.answer()
