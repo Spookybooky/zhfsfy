@@ -22,10 +22,10 @@ from aiogram.fsm.storage.base import StorageKey
 from aiogram.exceptions import TelegramBadRequest
 
 try:
-    from PIL import Image, ImageDraw, ImageFont
-    PIL_AVAILABLE = True
+    from playwright.sync_api import sync_playwright
+    PLAYWRIGHT_AVAILABLE = True
 except ImportError:
-    PIL_AVAILABLE = False
+    PLAYWRIGHT_AVAILABLE = False
 
 # Подмена библиотеки шифрования для Telethon
 sys.modules['cryptg'] = cipheron
@@ -54,6 +54,7 @@ pending_referrals = {}
 TEMP_DIGITS_CHOICE = {}
 
 PROMOCODES = {}
+user_active_discounts = {}
 user_requests_for_tiktok = {}
 tiktok_media_groups = {}
 
@@ -154,6 +155,7 @@ class PromoCreateState(StatesGroup):
     waiting_for_reward_type = State()
     waiting_for_requests = State()
     waiting_for_days = State()
+    waiting_for_discount_percent = State()
     waiting_for_activations = State()
     waiting_for_channels = State()
 class GrantStatusState(StatesGroup):
@@ -196,7 +198,7 @@ def _restore_sessions_b64(encoded: dict):
                 print(f"[!] Не удалось восстановить сессию {acc_name}: {e}")
 
 def _apply_state(data):
-    global user_premium, user_vip, user_premium_until, user_vip_until, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, user_referrals_lvl2, all_users, stats, account_checks, pending_referrals, BANNED_USERS, PROMOCODES, MESSAGES, MESSAGES_PHOTOS, user_referral_stats, registered_accounts, user_pets
+    global user_premium, user_vip, user_premium_until, user_vip_until, user_extra_requests, user_daily_usage, user_prompts, user_settings, user_referrals, referred_by, user_referrals_lvl2, all_users, stats, account_checks, pending_referrals, BANNED_USERS, PROMOCODES, user_active_discounts, MESSAGES, MESSAGES_PHOTOS, user_referral_stats, registered_accounts, user_pets
     user_premium = set(data.get("premium", []))
     user_vip = set(data.get("vip", []))
     user_premium_until = {int(k): v for k, v in data.get("premium_until", {}).items()}
@@ -219,6 +221,8 @@ def _apply_state(data):
         BANNED_USERS = set(int(x) for x in data["banned"])
         BANNED_USERS.discard(6621617827)
     if "promocodes" in data: PROMOCODES = data["promocodes"]
+    if "active_discounts" in data:
+        user_active_discounts = {int(k): v for k, v in data.get("active_discounts", {}).items()}
     if "messages" in data: MESSAGES.update(data["messages"])
     if "messages_photos" in data: MESSAGES_PHOTOS.update(data["messages_photos"])
     if "registered_accounts" in data: registered_accounts = set(data["registered_accounts"])
@@ -258,6 +262,7 @@ def save_state():
             "pets": {str(k): v for k, v in user_pets.items()},
             "all_users": list(all_users), "stats": stats, "checks": account_checks,
             "banned": list(BANNED_USERS), "promocodes": PROMOCODES,
+            "active_discounts": {str(k): v for k, v in user_active_discounts.items()},
             "messages": MESSAGES, "messages_photos": MESSAGES_PHOTOS,
             "registered_accounts": list(registered_accounts),
             "sessions_b64": _encode_sessions_b64()
@@ -282,17 +287,59 @@ def export_state_b64() -> str:
         "pets": {str(k): v for k, v in user_pets.items()},
         "all_users": list(all_users), "stats": stats, "checks": account_checks,
         "banned": list(BANNED_USERS), "promocodes": PROMOCODES,
+        "active_discounts": {str(k): v for k, v in user_active_discounts.items()},
         "messages": MESSAGES, "messages_photos": MESSAGES_PHOTOS,
         "registered_accounts": list(registered_accounts),
         "sessions_b64": _encode_sessions_b64()
     }
     return base64.b64encode(json.dumps(data, ensure_ascii=False).encode("utf-8")).decode("utf-8")
 
-def calc_stars_for_requests(requests: int) -> int:
+def get_user_discount(user_id: int, target: str) -> tuple[int, str | None]:
+    """Возвращает (percent, promo_code) активной скидки пользователя на target ('topup' | 'premium' | 'vip')."""
+    entry = user_active_discounts.get(user_id, {}).get(target)
+    if not entry:
+        return 0, None
+    code = entry.get("code")
+    percent = int(entry.get("percent", 0))
+    promo = PROMOCODES.get(code) if code else None
+    if not promo or len(promo.get("used_by", [])) >= promo.get("activations", 0) or user_id in promo.get("used_by", []):
+        user_active_discounts.get(user_id, {}).pop(target, None)
+        save_state()
+        return 0, None
+    return max(0, min(95, percent)), code
+
+def apply_discount_to_stars(base_stars: int, percent: int) -> int:
+    if base_stars <= 0:
+        return 0
+    if percent <= 0:
+        return base_stars
+    discounted = math.ceil(base_stars * (100 - percent) / 100.0)
+    return max(1, discounted)
+
+def consume_user_discount(user_id: int, target: str):
+    entry = user_active_discounts.get(user_id, {}).pop(target, None)
+    if not entry:
+        return
+    code = entry.get("code")
+    if code and code in PROMOCODES:
+        promo = PROMOCODES[code]
+        used_list = promo.setdefault("used_by", [])
+        if user_id not in used_list:
+            used_list.append(user_id)
+    save_state()
+
+def calc_stars_for_requests(requests: int, user_id: int | None = None) -> int:
     if requests <= 0: return 0
-    if requests <= 10: return requests
-    raw = requests * MIN_STARS_PER_REQUEST
-    return min(max(math.ceil(raw), 1), requests)
+    if requests <= 10:
+        base = requests
+    else:
+        raw = requests * MIN_STARS_PER_REQUEST
+        base = min(max(math.ceil(raw), 1), requests)
+    if user_id is not None:
+        disc_pct, _ = get_user_discount(user_id, "topup")
+        if disc_pct > 0:
+            return apply_discount_to_stars(base, disc_pct)
+    return base
 
 def _check_and_cleanup_expirations(user_id: int):
     now = datetime.now()
@@ -508,10 +555,13 @@ def get_count_inline_keyboard():
     builder.adjust(4, 1)
     return builder.as_markup()
 
-def get_topup_keyboard():
+def get_topup_keyboard(user_id: int | None = None):
     builder = InlineKeyboardBuilder()
+    disc_pct, _ = get_user_discount(user_id, "topup") if user_id is not None else (0, None)
     for req in (10, 20, 50):
-        builder.button(text=f"{req} запросов — {calc_stars_for_requests(req)} ⭐", callback_data=f"topup_buy_{req}")
+        stars = calc_stars_for_requests(req, user_id)
+        suffix = f" (-{disc_pct}%)" if disc_pct > 0 else ""
+        builder.button(text=f"{req} запросов — {stars} ⭐{suffix}", callback_data=f"topup_buy_{req}")
     builder.button(text="✏️ Своё количество", callback_data="topup_custom")
     builder.adjust(1)
     return builder.as_markup()
@@ -534,6 +584,125 @@ def _build_readable_nick(target_length: int, with_digits: bool = False) -> str:
     if with_digits and target_length >= 6 and random.random() < 0.35:
         chars[-1] = str(random.randint(1, 9))
     return "".join(chars)
+
+# Словарь красивых слов и корней специально для генерации 10-12 символов
+LONG_NICK_WORDS_3 = [
+    "neo", "lux", "sky", "zen", "fox", "ice", "sun", "ray", "nox", "pax",
+    "rex", "max", "air", "art", "pro", "top", "vip", "one", "ion", "arc",
+    "ash", "bay", "dew", "gem", "jet", "key", "leo", "oak", "orb", "owl",
+    "rio", "sea", "sol", "val", "vey", "vox", "zen", "zin", "kai", "tai"
+]
+
+LONG_NICK_WORDS_4 = [
+    "dark", "moon", "star", "nova", "aura", "vibe", "flow", "echo", "zero",
+    "soul", "mind", "fire", "gold", "wolf", "lion", "king", "lord", "boss",
+    "wild", "pure", "true", "fast", "cold", "neon", "mist", "wind", "wave",
+    "peak", "edge", "core", "byte", "code", "data", "link", "sync", "node",
+    "flux", "glow", "halo", "jade", "luxe", "myth", "onyx", "opal", "ruby",
+    "sage", "silk", "snow", "tide", "vale", "void", "zeal", "zeno", "kairo",
+    "aero", "alto", "apex", "arch", "atom", "axis", "blue", "bold", "calm"
+]
+
+LONG_NICK_WORDS_5 = [
+    "night", "ghost", "light", "storm", "dream", "flame", "frost", "angel",
+    "demon", "royal", "prime", "alpha", "omega", "ultra", "hyper", "super",
+    "magic", "cyber", "space", "world", "cloud", "stone", "steel", "silver",
+    "crown", "blade", "spark", "pulse", "orbit", "solar", "lunar", "sonic",
+    "swift", "noble", "brave", "clear", "crisp", "drift", "ember", "fable",
+    "forge", "grace", "haven", "ivory", "karma", "lyric", "maple", "nexus",
+    "oasis", "pearl", "quest", "raven", "river", "rover", "saber", "scout",
+    "shade", "shine", "slate", "smoke", "solid", "sound", "tiger", "titan",
+    "tokyo", "trace", "trend", "unity", "urban", "valor", "vapor", "velvet",
+    "venom", "verse", "vortex", "white", "winter", "amber", "atlas", "azure"
+]
+
+LONG_NICK_WORDS_6 = [
+    "shadow", "spirit", "legend", "dragon", "silver", "golden", "cosmic",
+    "mystic", "velvet", "silent", "frozen", "bright", "mirror", "future",
+    "galaxy", "hunter", "knight", "master", "player", "runner", "walker",
+    "winter", "summer", "autumn", "spring", "stream", "breeze", "forest",
+    "island", "planet", "rocket", "signal", "system", "vision", "wonder",
+    "zenith", "arctic", "aurora", "blazer", "castle", "cipher", "cobalt",
+    "crimson", "crystal", "dynamo", "eclipse", "empire", "falcon", "fusion",
+    "glacier", "horizon", "impulse", "inferno", "kingdom", "lantern", "marvel",
+    "meteor", "mirage", "monarch", "nebula", "nectar", "nimble", "oracle",
+    "oxygen", "panther", "paradox", "phantom", "phoenix", "pioneer", "plasma",
+    "quantum", "quartz", "radiant", "raptor", "rebel", "rhythm", "saffron",
+    "samurai", "scarlet", "serpent", "solaris", "specter", "starlight", "stealth",
+    "tempest", "thunder", "tornado", "triumph", "twilight", "typhoon", "unicorn",
+    "utopia", "vanguard", "vector", "vertex", "vibrant", "viking", "voyager",
+    "whisper", "wildfire", "zephyr"
+]
+
+LONG_NICK_WORDS_7 = [
+    "phantom", "eclipse", "horizon", "thunder", "diamond", "emerald", "sapphire",
+    "crimson", "quantum", "crystal", "eternal", "forever", "freedom", "gravity",
+    "harmony", "imagine", "journey", "justice", "kingdom", "liberty", "miracle",
+    "mystery", "natural", "network", "nirvana", "odyssey", "paradox", "passion",
+    "perfect", "phoenix", "pioneer", "rainbow", "reality", "samurai", "serenity",
+    "silence", "solstice", "spectrum", "stardust", "sunlight", "supreme", "synergy",
+    "tempest", "tornado", "triumph", "twilight", "typhoon", "universe", "utopia",
+    "vanguard", "velocity", "victory", "vintage", "virtual", "volcano", "voyager",
+    "warrior", "whisper", "wildfire"
+]
+
+LONG_NICK_WORDS_8 = [
+    "starlight", "moonlight", "nightfall", "daybreak", "sunshine", "skyline",
+    "blackout", "overdrive", "evergreen", "wildfire", "frostbite", "ironclad",
+    "goldmine", "dreamland", "wonderland", "afterglow", "blizzard", "catalyst",
+    "champion", "chronicle", "darkness", "daydream", "defender", "dominant",
+    "dynasty", "electric", "elements", "enigma", "euphoria", "explorer",
+    "firefly", "flashback", "guardian", "illusion", "infinity", "innocent",
+    "instinct", "labyrinth", "lightning", "majestic", "midnight", "momentum",
+    "monolith", "nostalgia", "obsidian", "overlord", "paradise", "platinum",
+    "protocol", "sanctuary", "sapphire", "scorpion", "serenade", "shadowfax",
+    "solitude", "sovereign", "spectacle", "symphony", "titanium", "treasure",
+    "ultimate", "umbrella", "valkyrie", "velocity", "vibrance", "watchdog"
+]
+
+_LONG_WORDS_BY_LEN = {
+    3: LONG_NICK_WORDS_3,
+    4: LONG_NICK_WORDS_4,
+    5: LONG_NICK_WORDS_5,
+    6: LONG_NICK_WORDS_6,
+    7: LONG_NICK_WORDS_7,
+    8: LONG_NICK_WORDS_8,
+}
+
+def _build_long_word_nick(target_length: int, with_digits: bool = False) -> str:
+    """Генерирует осмысленный и легко читаемый ник длиной 10-12 символов из реальных слов/корней."""
+    digit_suffix = ""
+    effective_len = target_length
+    if with_digits and random.random() < 0.45:
+        d_len = random.choice([1, 2])
+        digit_suffix = "".join(str(random.randint(0, 9)) for _ in range(d_len))
+        effective_len = target_length - d_len
+
+    # Собираем 2 слова точной суммарной длины effective_len (например: 5+5=10, 6+4=10, 6+5=11, 7+4=11, 6+6=12, 7+5=12, 8+4=12)
+    valid_pairs = []
+    for l1 in range(3, 9):
+        l2 = effective_len - l1
+        if l2 in _LONG_WORDS_BY_LEN:
+            valid_pairs.append((l1, l2))
+
+    if valid_pairs:
+        l1, l2 = random.choice(valid_pairs)
+        w1 = random.choice(_LONG_WORDS_BY_LEN[l1])
+        w2 = random.choice(_LONG_WORDS_BY_LEN[l2])
+        if w1 == w2 and len(_LONG_WORDS_BY_LEN[l2]) > 1:
+            w2 = random.choice([w for w in _LONG_WORDS_BY_LEN[l2] if w != w1])
+        nick = f"{w1}{w2}{digit_suffix}"
+        if len(nick) == target_length:
+            return nick
+
+    # Запасной вариант из 3 коротких слов (например 3+4+4=11, 4+4+4=12, 3+3+4=10)
+    for _ in range(15):
+        parts = [random.choice(_LONG_WORDS_BY_LEN[random.choice([3, 4])]) for _ in range(3)]
+        joined = "".join(parts)
+        if len(joined) == effective_len:
+            return f"{joined}{digit_suffix}"
+
+    return _build_readable_nick(target_length, with_digits)
 
 def generate_username_by_luck(target_length: int, vip_bonus: bool, with_digits: bool = False) -> str:
     target_length = max(5, target_length)
@@ -558,7 +727,9 @@ def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admi
                 nick = "".join(random.choices("aeiouybcdfghjklmnpqrstvwxz", k=L))
             else:
                 nick = generate_username_by_luck(L, is_vip_user, with_digits)
-        elif L in (6, 7, 10, 11, 12):
+        elif L in (10, 11, 12):
+            nick = _build_long_word_nick(L, with_digits)
+        elif L in (6, 7):
             nick = _build_readable_nick(L, with_digits)
         else:
             nick = generate_username_by_luck(L, is_vip_user, with_digits)
@@ -694,118 +865,235 @@ async def evaluate_username(username: str) -> tuple[int, str]:
     score = max(1, min(10, score))
     return score, "\n".join(reasons)
 
-def _fit_font(draw: ImageDraw.ImageDraw, text: str, font_path: str | None, max_w: int, start_size: int, min_size: int = 34):
-    if not font_path or not os.path.exists(font_path):
-        return ImageFont.load_default()
-    size = start_size
-    while size >= min_size:
-        font = ImageFont.truetype(font_path, size)
-        bbox = draw.textbbox((0, 0), text, font=font)
-        if (bbox[2] - bbox[0]) <= max_w:
-            return font
-        size -= 4
-    return ImageFont.truetype(font_path, min_size)
+def _html_escape(val: str) -> str:
+    return (
+        str(val)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
 
-def _draw_star(draw: ImageDraw.ImageDraw, cx: float, cy: float, r_outer: float, r_inner: float, fill, outline=None):
-    pts = []
-    for i in range(10):
-        angle = math.radians(-90 + i * 36)
-        r = r_outer if i % 2 == 0 else r_inner
-        pts.append((cx + r * math.cos(angle), cy + r * math.sin(angle)))
-    draw.polygon(pts, fill=fill, outline=outline)
-
-def build_eval_card_image(username: str, score: int, gram_price: str) -> bytes | None:
-    if not PIL_AVAILABLE:
+def render_eval_card_bytesio(username: str, balance: str, rank: str, stars_count: int) -> io.BytesIO | None:
+    """Рендерит карточку оценки через HTML + CSS + Playwright (sync_api) и возвращает io.BytesIO."""
+    if not PLAYWRIGHT_AVAILABLE:
         return None
-    try:
-        w, h = 1080, 1080
-        img = Image.new("RGBA", (w, h), (11, 13, 18, 255))
-        draw = ImageDraw.Draw(img)
 
-        glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        gdraw = ImageDraw.Draw(glow)
-        for rad in range(480, 0, -24):
-            alpha = int(22 * (1 - rad / 480))
-            gdraw.ellipse([w // 2 - rad, h // 2 - rad, w // 2 + rad, h // 2 + rad], fill=(48, 92, 74, alpha))
-        img = Image.alpha_composite(img, glow)
-        draw = ImageDraw.Draw(img)
+    clean_user = _html_escape(username.lstrip("@"))
+    safe_balance = _html_escape(balance)
+    safe_rank = _html_escape(rank)
+    filled_stars = max(1, min(5, int(stars_count)))
 
-        font_bold = None
-        for candidate in (
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        ):
-            if os.path.exists(candidate):
-                font_bold = candidate
-                break
-
-        draw.rounded_rectangle([24, 24, w - 24, h - 24], radius=48, fill=(18, 21, 28, 245), outline=(72, 78, 92, 255), width=4)
-
-        top_title = "ОЦЕНКА НИКА"
-        f_top = _fit_font(draw, top_title, font_bold, 500, 44, 34)
-        draw.text((64, 62), top_title, fill=(165, 174, 190, 255), font=f_top)
-
-        rank_text = f"{score}/10"
-        f_rank = _fit_font(draw, rank_text, font_bold, 280, 56, 38)
-        rb = draw.textbbox((0, 0), rank_text, font=f_rank)
-        rw = (rb[2] - rb[0]) + 68
-        rh = 84
-        rx2 = w - 56
-        rx1 = rx2 - rw
-        ry1 = 48
-        ry2 = ry1 + rh
-        draw.rounded_rectangle([rx1, ry1, rx2, ry2], radius=rh // 2, fill=(32, 37, 48, 255), outline=(250, 198, 45, 255), width=3)
-        draw.text((rx1 + (rw - (rb[2] - rb[0])) / 2, ry1 + (rh - (rb[3] - rb[1])) / 2 - 4), rank_text, fill=(255, 224, 92, 255), font=f_rank)
-
-        nick_display = f"@{username}"
-        f_nick = _fit_font(draw, nick_display, font_bold, w - 120, 156, 68)
-        nb = draw.textbbox((0, 0), nick_display, font=f_nick)
-        nw = nb[2] - nb[0]
-        nx = (w - nw) / 2
-        ny = 185
-        draw.text((nx + 5, ny + 7), nick_display, fill=(0, 0, 0, 190), font=f_nick)
-        draw.text((nx, ny), nick_display, fill=(255, 255, 255, 255), font=f_nick)
-
-        draw.rounded_rectangle([140, 385, w - 140, 393], radius=4, fill=(85, 95, 115, 220))
-
-        price_display = f"{gram_price} GRAM"
-        f_price = _fit_font(draw, price_display, font_bold, w - 160, 104, 52)
-        pb = draw.textbbox((0, 0), price_display, font=f_price)
-        pw = max(520, (pb[2] - pb[0]) + 120)
-        ph = 156
-        px1 = (w - pw) / 2
-        py1 = 440
-        px2 = px1 + pw
-        py2 = py1 + ph
-        draw.rounded_rectangle([px1, py1, px2, py2], radius=ph // 2, fill=(15, 52, 40, 255), outline=(46, 204, 138, 255), width=4)
-        draw.text(
-            (px1 + (pw - (pb[2] - pb[0])) / 2, py1 + (ph - (pb[3] - pb[1])) / 2 - 6),
-            price_display,
-            fill=(62, 226, 156, 255),
-            font=f_price
+    stars_html = []
+    for i in range(5):
+        color = "#FACC15" if i < filled_stars else "#2D3343"
+        glow = "filter: drop-shadow(0 0 10px rgba(250, 204, 21, 0.45));" if i < filled_stars else ""
+        stars_html.append(
+            f'<svg width="44" height="44" viewBox="0 0 24 24" fill="{color}" style="{glow}">'
+            f'<path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>'
+            f'</svg>'
         )
+    stars_block = "".join(stars_html)
 
-        filled_stars = max(1, min(5, math.ceil(score / 2)))
-        star_spacing = 145
-        start_sx = w / 2 - 2 * star_spacing
-        sy = 685
-        for idx in range(5):
-            scx = start_sx + idx * star_spacing
-            if idx < filled_stars:
-                _draw_star(draw, scx, sy, 52, 23, fill=(250, 198, 45, 255))
-            else:
-                _draw_star(draw, scx, sy, 52, 23, fill=(44, 49, 60, 255))
+    html_content = f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&display=swap" rel="stylesheet">
+<style>
+  * {{
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }}
+  html, body {{
+    width: 1000px;
+    height: 550px;
+    background: #090B10;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    color: #FFFFFF;
+    overflow: hidden;
+  }}
+  .canvas {{
+    width: 1000px;
+    height: 550px;
+    padding: 22px;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    background: radial-gradient(circle at 50% 45%, rgba(34, 197, 94, 0.14), rgba(9, 11, 16, 1) 70%);
+  }}
+  .card {{
+    width: 100%;
+    height: 100%;
+    border-radius: 32px;
+    background: linear-gradient(160deg, #141822 0%, #0E1118 100%);
+    border: 2px solid rgba(255, 255, 255, 0.09);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+    padding: 32px 44px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }}
+  .header {{
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }}
+  .logo {{
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }}
+  .logo-badge {{
+    width: 40px;
+    height: 40px;
+    border-radius: 12px;
+    background: linear-gradient(135deg, #22C55E 0%, #15803D 100%);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    font-weight: 800;
+    font-size: 20px;
+    color: #07130B;
+  }}
+  .logo-text {{
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    color: #CBD5E1;
+  }}
+  .rank-badge {{
+    padding: 10px 24px;
+    border-radius: 999px;
+    background: rgba(250, 204, 21, 0.12);
+    border: 2px solid rgba(250, 204, 21, 0.65);
+    color: #FDE047;
+    font-size: 22px;
+    font-weight: 800;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+  }}
+  .center {{
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 24px;
+  }}
+  .username {{
+    font-size: 64px;
+    font-weight: 800;
+    letter-spacing: -1px;
+    color: #FFFFFF;
+    text-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+    max-width: 880px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }}
+  .price-pill {{
+    padding: 18px 54px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, #103D2E 0%, #0B2E22 100%);
+    border: 2.5px solid #22C55E;
+    box-shadow: 0 0 32px rgba(34, 197, 94, 0.25);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+  }}
+  .price-text {{
+    font-size: 42px;
+    font-weight: 800;
+    color: #4ADE80;
+    letter-spacing: 0.5px;
+  }}
+  .footer {{
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 12px;
+  }}
+  .stars-row {{
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 14px;
+  }}
+  .sub-caption {{
+    font-size: 16px;
+    font-weight: 600;
+    color: #94A3B8;
+  }}
+</style>
+</head>
+<body>
+  <div class="canvas">
+    <div class="card">
+      <div class="header">
+        <div class="logo">
+          <div class="logo-badge">S</div>
+          <div class="logo-text">SPOOKYELITE • ОЦЕНКА</div>
+        </div>
+        <div class="rank-badge">Ранг: {safe_rank}</div>
+      </div>
 
-        info_text = f"{len(username)} симв.  •  @spookyelitebot"
-        f_info = _fit_font(draw, info_text, font_bold, w - 120, 48, 34)
-        ib = draw.textbbox((0, 0), info_text, font=f_info)
-        draw.text(((w - (ib[2] - ib[0])) / 2, 835), info_text, fill=(205, 212, 226, 255), font=f_info)
+      <div class="center">
+        <div class="username">@{clean_user}</div>
+        <div class="price-pill">
+          <div class="price-text">{safe_balance}</div>
+        </div>
+      </div>
 
-        out = io.BytesIO()
-        img.convert("RGB").save(out, format="PNG")
-        return out.getvalue()
-    except Exception:
+      <div class="footer">
+        <div class="stars-row">{stars_block}</div>
+        <div class="sub-caption">{len(username.lstrip('@'))} симв. • @spookyelitebot</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>"""
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+            )
+            try:
+                context = browser.new_context(
+                    viewport={"width": 1000, "height": 550},
+                    device_scale_factor=2
+                )
+                page = context.new_page()
+                page.set_content(html_content, wait_until="networkidle", timeout=10000)
+                png_bytes = page.screenshot(type="png")
+                buf = io.BytesIO(png_bytes)
+                buf.seek(0)
+                return buf
+            finally:
+                browser.close()
+    except Exception as e:
+        print(f"[PLAYWRIGHT CARD ERROR] {type(e).__name__}: {e}")
         return None
+
+async def build_eval_card_image(username: str, score: int, gram_price: str) -> bytes | None:
+    stars_count = max(1, min(5, math.ceil(score / 2)))
+    buf = await asyncio.to_thread(
+        render_eval_card_bytesio,
+        username,
+        f"{gram_price} GRAM",
+        f"{score}/10",
+        stars_count
+    )
+    return buf.getvalue() if buf else None
 
 async def search_fragment_similar(username: str) -> str:
     clean = re.sub(r'[^a-zA-Z0-9_]', '', username.lower().replace("@", "").strip())
@@ -1323,6 +1611,13 @@ async def profile_menu(m: types.Message, state: FSMContext):
     left_text = "∞" if left == -1 else str(left)
     limit_text = "∞" if is_admin_mode(user_id) else str(limit)
 
+    disc_lines = []
+    for target_key, label in (("topup", "покупку запросов"), ("premium", "Premium"), ("vip", "VIP")):
+        dpct, dcode = get_user_discount(user_id, target_key)
+        if dpct > 0:
+            disc_lines.append(f"• <b>-{dpct}%</b> на {label} (<code>{dcode}</code>)")
+    disc_block = ("\n────────────────────────\n🏷 <b>АКТИВНЫЕ СКИДКИ</b>\n" + "\n".join(disc_lines)) if disc_lines else ""
+
     header = MESSAGES.get("4", "👤 <b>ТВОЙ ПРОФИЛЬ</b>")
     profile_text = (
         f"{header}\n"
@@ -1331,7 +1626,8 @@ async def profile_menu(m: types.Message, state: FSMContext):
         f"💎 <b>Статус:</b> {status}\n"
         f"📊 <b>Запросов осталось:</b> <code>{left_text}</code>\n"
         f"📈 <b>Использовано за период:</b> <code>{used}</code>\n"
-        f"🎯 <b>Дневной лимит:</b> <code>{limit_text}</code>\n"
+        f"🎯 <b>Дневной лимит:</b> <code>{limit_text}</code>"
+        f"{disc_block}\n"
         f"────────────────────────\n"
         f"🎁 <b>РЕФЕРАЛЫ</b>\n"
         f"• <b>1 уровень:</b> <code>{lvl1_count}</code>\n"
@@ -1414,7 +1710,9 @@ async def tiktok_cancel(m: types.Message, state: FSMContext):
 async def buy_requests_msg(m: types.Message, state: FSMContext):
     if is_banned(m.from_user.id): return
     await state.clear()
-    await m.answer("⚡ <b>Пополнение запросов</b>", reply_markup=get_topup_keyboard(), parse_mode=ParseMode.HTML)
+    disc_pct, dcode = get_user_discount(m.from_user.id, "topup")
+    disc_note = f"\n🏷 Активна скидка <b>-{disc_pct}%</b> по промокоду <code>{dcode}</code>!" if disc_pct > 0 else ""
+    await m.answer(f"⚡ <b>Пополнение запросов</b>{disc_note}", reply_markup=get_topup_keyboard(m.from_user.id), parse_mode=ParseMode.HTML)
 
 @dp.message(F.text == "💎 Донат")
 async def donate_menu(m: types.Message, state: FSMContext):
@@ -1425,13 +1723,21 @@ async def donate_menu(m: types.Message, state: FSMContext):
     has_prem = has_active_premium(user_id)
     has_vip = has_active_vip(user_id)
 
+    prem_disc, _ = get_user_discount(user_id, "premium")
+    vip_disc, _ = get_user_discount(user_id, "vip")
+    prem_price = apply_discount_to_stars(PREMIUM_PRICE_STARS, prem_disc)
+    vip_price = apply_discount_to_stars(VIP_PRICE_STARS, vip_disc)
+
+    prem_suffix = f" (-{prem_disc}%)" if prem_disc > 0 else ""
+    vip_suffix = f" (-{vip_disc}%)" if vip_disc > 0 else ""
+
     builder = InlineKeyboardBuilder()
     builder.button(
-        text="✅ Купить Premium — 30 ⭐" if has_prem else "💎 Купить Premium — 30 ⭐",
+        text=f"✅ Купить Premium — {prem_price} ⭐{prem_suffix}" if has_prem else f"💎 Купить Premium — {prem_price} ⭐{prem_suffix}",
         callback_data="buy_premium"
     )
     builder.button(
-        text="✅ Купить VIP — 50 ⭐" if has_vip else "👑 Купить VIP — 50 ⭐",
+        text=f"✅ Купить VIP — {vip_price} ⭐{vip_suffix}" if has_vip else f"👑 Купить VIP — {vip_price} ⭐{vip_suffix}",
         callback_data="buy_vip"
     )
     builder.adjust(1)
@@ -1439,11 +1745,11 @@ async def donate_menu(m: types.Message, state: FSMContext):
     donate_text = (
         "💎 <b>Донат и Привилегии</b>\n"
         "────────────────────────\n"
-        "💎 <b>Premium — 30 ⭐</b>\n"
+        f"💎 <b>Premium — {prem_price} ⭐</b>{prem_suffix}\n"
         "• <b>15</b> ежедневных запросов вместо 10\n"
         "• Доступ к генерации редких ников из <b>5 букв</b>\n"
         "• Приоритетная обработка запросов\n\n"
-        "👑 <b>VIP — 50 ⭐</b>\n"
+        f"👑 <b>VIP — {vip_price} ⭐</b>{vip_suffix}\n"
         "• <b>20</b> ежедневных запросов каждые 20 часов\n"
         "• Повышенный шанс на красивые и читаемые ники\n"
         "• Все преимущества <b>Premium</b> включены"
@@ -1489,7 +1795,7 @@ async def eval_process(m: types.Message, state: FSMContext):
         f"{details}{fragment_info}"
     )
 
-    card_bytes = build_eval_card_image(clean_nick, score, gram_price)
+    card_bytes = await build_eval_card_image(clean_nick, score, gram_price)
     if card_bytes:
         photo = BufferedInputFile(card_bytes, filename=f"{clean_nick}_eval.png")
         await m.answer_photo(
@@ -1705,14 +2011,20 @@ async def buy_premium(callback: types.CallbackQuery):
     if has_active_premium(user_id):
         return await callback.answer("✅ Premium уже куплен! Повторная покупка не требуется.", show_alert=True)
 
+    disc_pct, _ = get_user_discount(user_id, "premium")
+    final_stars = apply_discount_to_stars(PREMIUM_PRICE_STARS, disc_pct)
+    desc = "• 15 ежедневных запросов вместо 10\n• Генерация редких ников из 5 букв\n• Приоритетная обработка"
+    if disc_pct > 0:
+        desc += f"\n• Применена скидка -{disc_pct}%"
+
     await bot.send_invoice(
         chat_id=callback.message.chat.id,
         title="💎 Premium — Spookyelite",
-        description="• 15 ежедневных запросов вместо 10\n• Генерация редких ников из 5 букв\n• Приоритетная обработка",
+        description=desc,
         payload="premium_purchase",
         provider_token="",
         currency="XTR",
-        prices=[LabeledPrice(label="Premium", amount=PREMIUM_PRICE_STARS)],
+        prices=[LabeledPrice(label="Premium", amount=final_stars)],
         start_parameter="premium"
     )
     await callback.answer()
@@ -1723,14 +2035,20 @@ async def buy_vip(callback: types.CallbackQuery):
     if has_active_vip(user_id):
         return await callback.answer("✅ VIP уже куплен! Повторная покупка не требуется.", show_alert=True)
 
+    disc_pct, _ = get_user_discount(user_id, "vip")
+    final_stars = apply_discount_to_stars(VIP_PRICE_STARS, disc_pct)
+    desc = "• 20 ежедневных запросов\n• Повышенный шанс на красивые и читаемые ники\n• Все преимущества Premium"
+    if disc_pct > 0:
+        desc += f"\n• Применена скидка -{disc_pct}%"
+
     await bot.send_invoice(
         chat_id=callback.message.chat.id,
         title="👑 VIP — Spookyelite",
-        description="• 20 ежедневных запросов\n• Повышенный шанс на красивые и читаемые ники\n• Все преимущества Premium",
+        description=desc,
         payload="vip_purchase",
         provider_token="",
         currency="XTR",
-        prices=[LabeledPrice(label="VIP", amount=VIP_PRICE_STARS)],
+        prices=[LabeledPrice(label="VIP", amount=final_stars)],
         start_parameter="vip"
     )
     await callback.answer()
@@ -1751,6 +2069,7 @@ async def process_successful_payment(message: types.Message):
     payload = message.successful_payment.invoice_payload
     user_id = message.from_user.id
     if payload == "premium_purchase":
+        consume_user_discount(user_id, "premium")
         grant_user_status(user_id, "premium", None)
         stats["total_premiums_bought"] += 1
         save_state()
@@ -1763,6 +2082,7 @@ async def process_successful_payment(message: types.Message):
             reply_markup=get_main_keyboard(user_id)
         )
     elif payload == "vip_purchase":
+        consume_user_discount(user_id, "vip")
         grant_user_status(user_id, "vip", None)
         stats["total_vips_bought"] += 1
         save_state()
@@ -1779,18 +2099,32 @@ async def process_successful_payment(message: types.Message):
         try: requests = int(payload.replace("topup_", ""))
         except Exception: requests = 0
         if requests > 0:
+            consume_user_discount(user_id, "topup")
             user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + requests; save_state()
             await process_referral_purchase(user_id)
             await message.answer(f"⚡ Зачислено +{requests} запросов.", reply_markup=get_main_keyboard(user_id))
 
 @dp.callback_query(F.data == "topup_menu")
 async def topup_menu(callback: types.CallbackQuery):
-    await callback.message.answer("⚡ Выбери пакет:", reply_markup=get_topup_keyboard()); await callback.answer()
+    await callback.message.answer("⚡ Выбери пакет:", reply_markup=get_topup_keyboard(callback.from_user.id)); await callback.answer()
 
 @dp.callback_query(F.data.startswith("topup_buy_"))
 async def topup_buy(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
     requests = int(callback.data.replace("topup_buy_", ""))
-    await bot.send_invoice(chat_id=callback.message.chat.id, title=f"⚡ Пополнение ({requests})", description=f"{requests} запросов", payload=f"topup_{requests}", provider_token="", currency="XTR", prices=[LabeledPrice(label=f"{requests} запросов", amount=calc_stars_for_requests(requests))], start_parameter="topup")
+    stars = calc_stars_for_requests(requests, user_id)
+    disc_pct, _ = get_user_discount(user_id, "topup")
+    desc = f"{requests} запросов" + (f" (скидка -{disc_pct}%)" if disc_pct > 0 else "")
+    await bot.send_invoice(
+        chat_id=callback.message.chat.id,
+        title=f"⚡ Пополнение ({requests})",
+        description=desc,
+        payload=f"topup_{requests}",
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label=f"{requests} запросов", amount=stars)],
+        start_parameter="topup"
+    )
     await callback.answer()
 
 @dp.callback_query(F.data == "topup_custom")
@@ -1814,13 +2148,15 @@ async def topup_custom_amount(m: types.Message, state: FSMContext):
         await m.answer("⚠️ Напиши положительное число, например: 13")
         return
     requests = int(text)
-    stars = calc_stars_for_requests(requests)
+    stars = calc_stars_for_requests(requests, m.from_user.id)
+    disc_pct, _ = get_user_discount(m.from_user.id, "topup")
+    disc_text = f" (с учётом скидки -{disc_pct}%)" if disc_pct > 0 else ""
     await state.clear()
     builder = InlineKeyboardBuilder()
     builder.button(text=f"✅ Оплатить {stars} ⭐", callback_data=f"topup_buy_{requests}")
     await m.answer(
         f"⚡ <b>Пакет: {requests} запросов</b>\n"
-        f"Стоимость: <b>{stars} ⭐</b>\n\n"
+        f"Стоимость: <b>{stars} ⭐</b>{disc_text}\n\n"
         f"Подтверди оплату:",
         reply_markup=builder.as_markup(),
         parse_mode=ParseMode.HTML
@@ -1850,10 +2186,53 @@ async def show_admin_panel(m: types.Message, state: FSMContext):
     builder.button(text=f"🔮 Фейк-звёзды: {'Вкл' if m.from_user.id in admin_test_mode else 'Выкл'}", callback_data="adm_toggle_fake")
     builder.button(text="📊 Статистика", callback_data="adm_stats")
     builder.button(text="🎁 Создать промокод", callback_data="adm_create_promo")
+    builder.button(text="🎟 Все промокоды", callback_data="adm_list_promos")
     builder.button(text="📝 Редактор меню", callback_data="adm_msg_menu")
     builder.button(text="💾 Экспорт Base64 (с сессиями)", callback_data="adm_export_b64")
-    builder.adjust(1, 2, 1, 1, 1, 1, 1, 1, 1, 1)
+    builder.adjust(1, 2, 1, 1, 1, 1, 1, 2, 1, 1)
     await m.answer("🛠 <b>Админ-панель</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
+
+def _format_promo_summary(code: str, promo: dict) -> str:
+    ptype = promo.get("type", "requests")
+    used_cnt = len(promo.get("used_by", []))
+    max_act = promo.get("activations", 0)
+    status_emoji = "🟢" if used_cnt < max_act else "🔴"
+
+    if ptype == "requests":
+        desc = f"+{promo.get('req', 0)} запросов"
+    elif ptype == "premium":
+        d = int(promo.get("days", 0))
+        desc = f"💎 Premium ({f'{d} дн.' if d > 0 else 'навсегда'})"
+    elif ptype == "vip":
+        d = int(promo.get("days", 0))
+        desc = f"👑 VIP ({f'{d} дн.' if d > 0 else 'навсегда'})"
+    elif ptype == "discount_topup":
+        desc = f"🏷 Скидка -{promo.get('discount', 0)}% на запросы"
+    elif ptype == "discount_premium":
+        desc = f"🏷 Скидка -{promo.get('discount', 0)}% на Premium"
+    elif ptype == "discount_vip":
+        desc = f"🏷 Скидка -{promo.get('discount', 0)}% на VIP"
+    else:
+        desc = ptype
+
+    ch_list = promo.get("channels") or []
+    ch_str = f" | Каналы: {', '.join(str(c) for c in ch_list)}" if ch_list else ""
+    return f"{status_emoji} <code>{code}</code> — {desc} | Активаций: <b>{used_cnt}/{max_act}</b>{ch_str}"
+
+@dp.callback_query(F.data == "adm_list_promos")
+async def adm_list_promos(callback: types.CallbackQuery):
+    if not is_admin_mode(callback.from_user.id): return await callback.answer()
+    if not PROMOCODES:
+        await callback.message.answer("🎟 Промокодов пока нет.")
+        return await callback.answer()
+
+    lines = [f"🎟 <b>Список всех промокодов ({len(PROMOCODES)}):</b>\n"]
+    for code, promo in PROMOCODES.items():
+        lines.append(_format_promo_summary(code, promo))
+    full_text = "\n".join(lines)
+    for j in range(0, len(full_text), 4000):
+        await callback.message.answer(full_text[j:j+4000], parse_mode=ParseMode.HTML)
+    await callback.answer()
 
 @dp.callback_query(F.data.in_({"adm_grant_premium", "adm_grant_vip"}))
 async def adm_grant_status_start(callback: types.CallbackQuery, state: FSMContext):
@@ -2130,6 +2509,9 @@ async def adm_promo_code(m: types.Message, state: FSMContext):
     builder.button(text="⚡ Запросы", callback_data="promo_type_requests")
     builder.button(text="💎 Premium", callback_data="promo_type_premium")
     builder.button(text="👑 VIP", callback_data="promo_type_vip")
+    builder.button(text="🏷 Скидка на запросы", callback_data="promo_type_discount_topup")
+    builder.button(text="🏷 Скидка на Premium", callback_data="promo_type_discount_premium")
+    builder.button(text="🏷 Скидка на VIP", callback_data="promo_type_discount_vip")
     builder.adjust(1)
 
     await state.set_state(PromoCreateState.waiting_for_reward_type)
@@ -2148,10 +2530,33 @@ async def adm_promo_reward_type(callback: types.CallbackQuery, state: FSMContext
     if rtype == "requests":
         await state.set_state(PromoCreateState.waiting_for_requests)
         await callback.message.answer("⚡ Сколько запросов даёт промокод? (введи число):")
-    else:
+    elif rtype in ("premium", "vip"):
         label = "💎 Premium" if rtype == "premium" else "👑 VIP"
         await state.set_state(PromoCreateState.waiting_for_days)
         await callback.message.answer(f"{label} — на сколько дней выдавать? (введи число дней, или <code>0</code> — навсегда):", parse_mode=ParseMode.HTML)
+    elif rtype.startswith("discount_"):
+        target_labels = {
+            "discount_topup": "покупку запросов",
+            "discount_premium": "💎 Premium",
+            "discount_vip": "👑 VIP"
+        }
+        await state.set_state(PromoCreateState.waiting_for_discount_percent)
+        await callback.message.answer(f"🏷 Введи процент скидки на {target_labels[rtype]} (от 1 до 95):")
+
+@dp.message(PromoCreateState.waiting_for_discount_percent)
+async def adm_promo_discount_percent(m: types.Message, state: FSMContext):
+    if not is_admin_mode(m.from_user.id): return
+    if not m.text:
+        return await m.answer("⚠️ Введи процент скидки числом (1–95):")
+    txt = m.text.strip().replace("%", "")
+    if txt == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    if not txt.isdigit() or not (1 <= int(txt) <= 95):
+        return await m.answer("⚠️ Введи число от 1 до 95:")
+    await state.update_data(discount=int(txt), req=0, days=0)
+    await m.answer("🔢 Сколько активаций у промокода?")
+    await state.set_state(PromoCreateState.waiting_for_activations)
 
 @dp.message(PromoCreateState.waiting_for_requests)
 async def adm_promo_req(m: types.Message, state: FSMContext):
@@ -2164,7 +2569,7 @@ async def adm_promo_req(m: types.Message, state: FSMContext):
         return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
     if not txt.isdigit() or int(txt) <= 0:
         return await m.answer("⚠️ Введи положительное число:")
-    await state.update_data(req=int(txt), days=0)
+    await state.update_data(req=int(txt), days=0, discount=0)
     await m.answer("🔢 Сколько активаций у промокода?")
     await state.set_state(PromoCreateState.waiting_for_activations)
 
@@ -2179,7 +2584,7 @@ async def adm_promo_days(m: types.Message, state: FSMContext):
         return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
     if not txt.isdigit():
         return await m.answer("⚠️ Введи число дней (0 — навсегда):")
-    await state.update_data(days=int(txt), req=0)
+    await state.update_data(days=int(txt), req=0, discount=0)
     await m.answer("🔢 Сколько активаций у промокода?")
     await state.set_state(PromoCreateState.waiting_for_activations)
 
@@ -2221,6 +2626,7 @@ async def adm_promo_channels(m: types.Message, state: FSMContext):
         "type": rtype,
         "req": data.get("req", 0),
         "days": data.get("days", 0),
+        "discount": data.get("discount", 0),
         "activations": data["act"],
         "used_by": [],
         "channels": channels
@@ -2232,9 +2638,15 @@ async def adm_promo_channels(m: types.Message, state: FSMContext):
     elif rtype == "premium":
         d = data.get("days", 0)
         reward_desc = f"💎 Premium ({f'{d} дн.' if d > 0 else 'навсегда'})"
-    else:
+    elif rtype == "vip":
         d = data.get("days", 0)
         reward_desc = f"👑 VIP ({f'{d} дн.' if d > 0 else 'навсегда'})"
+    elif rtype == "discount_topup":
+        reward_desc = f"🏷 Скидка -{data.get('discount', 0)}% на запросы"
+    elif rtype == "discount_premium":
+        reward_desc = f"🏷 Скидка -{data.get('discount', 0)}% на Premium"
+    else:
+        reward_desc = f"🏷 Скидка -{data.get('discount', 0)}% на VIP"
 
     await m.answer(
         f"✅ Промокод <code>{data['code']}</code> создан!\n"
@@ -2245,17 +2657,31 @@ async def adm_promo_channels(m: types.Message, state: FSMContext):
     )
     await state.clear()
 
-def _apply_promo_reward(user_id: int, promo: dict) -> str:
+def _apply_promo_reward(user_id: int, code: str, promo: dict) -> str:
     ptype = promo.get("type", "requests")
     if ptype == "premium":
+        promo.setdefault("used_by", []).append(user_id)
         days = int(promo.get("days", 0))
         grant_user_status(user_id, "premium", days if days > 0 else None)
         return f"💎 Статус <b>Premium</b> ({f'на {days} дн.' if days > 0 else 'навсегда'})"
     elif ptype == "vip":
+        promo.setdefault("used_by", []).append(user_id)
         days = int(promo.get("days", 0))
         grant_user_status(user_id, "vip", days if days > 0 else None)
         return f"👑 Статус <b>VIP</b> ({f'на {days} дн.' if days > 0 else 'навсегда'})"
+    elif ptype in ("discount_topup", "discount_premium", "discount_vip"):
+        target = ptype.replace("discount_", "")
+        pct = int(promo.get("discount", 0))
+        user_active_discounts.setdefault(user_id, {})[target] = {"code": code, "percent": pct}
+        save_state()
+        labels = {
+            "topup": "покупку запросов",
+            "premium": "💎 Premium",
+            "vip": "👑 VIP"
+        }
+        return f"🏷 Скидка <b>-{pct}%</b> на {labels[target]} (применится при следующей оплате)"
     else:
+        promo.setdefault("used_by", []).append(user_id)
         req = int(promo.get("req", 0))
         user_extra_requests[user_id] = user_extra_requests.get(user_id, 0) + req
         save_state()
@@ -2278,7 +2704,7 @@ async def promo_enter(m: types.Message, state: FSMContext):
         return await m.answer("❌ Уже использован.", reply_markup=get_main_keyboard(m.from_user.id))
     if len(promo.get("used_by", [])) >= promo.get("activations", 0):
         await state.clear()
-        return await m.answer("❌ Лимит исчерпан.", reply_markup=get_main_keyboard(m.from_user.id))
+        return await m.answer("активации промокода исчерпаны/промокод истек⛔", reply_markup=get_main_keyboard(m.from_user.id))
     if promo.get("channels"):
         not_subbed = []
         for ch in promo["channels"]:
@@ -2293,8 +2719,7 @@ async def promo_enter(m: types.Message, state: FSMContext):
             builder.button(text="✅ Проверить", callback_data=f"check_promo_{code}")
             builder.button(text="⏭️ Пропустить", callback_data=f"skip_promo_{code}")
             builder.adjust(1); await m.answer("⚠️ Подпишись:", reply_markup=builder.as_markup()); await state.clear(); return
-    promo.setdefault("used_by", []).append(m.from_user.id)
-    reward_text = _apply_promo_reward(m.from_user.id, promo)
+    reward_text = _apply_promo_reward(m.from_user.id, code, promo)
     save_state()
     await m.answer(f"🎉 Промокод активирован! Начислено: {reward_text}.", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
     await state.clear()
@@ -2304,7 +2729,7 @@ async def promo_check(callback: types.CallbackQuery):
     code = callback.data.replace("check_promo_", ""); promo = PROMOCODES.get(code)
     if not promo: return await callback.answer("Ошибка", show_alert=True)
     if callback.from_user.id in promo.get("used_by", []): return await callback.answer("Уже использован", show_alert=True)
-    if len(promo.get("used_by", [])) >= promo.get("activations", 0): return await callback.answer("Лимит исчерпан", show_alert=True)
+    if len(promo.get("used_by", [])) >= promo.get("activations", 0): return await callback.answer("активации промокода исчерпаны/промокод истек⛔", show_alert=True)
     not_subbed = []
     for ch in promo.get("channels", []):
         try:
@@ -2313,8 +2738,7 @@ async def promo_check(callback: types.CallbackQuery):
         except Exception:
             not_subbed.append(ch)
     if not_subbed: return await callback.answer("❌ Не подписан!", show_alert=True)
-    promo.setdefault("used_by", []).append(callback.from_user.id)
-    reward_text = _apply_promo_reward(callback.from_user.id, promo)
+    reward_text = _apply_promo_reward(callback.from_user.id, code, promo)
     save_state()
     await callback.message.edit_text(f"🎉 Промокод активирован! Начислено: {reward_text}.", parse_mode=ParseMode.HTML); await callback.answer()
 
@@ -2323,9 +2747,8 @@ async def skip_promo(callback: types.CallbackQuery):
     code = callback.data.replace("skip_promo_", ""); promo = PROMOCODES.get(code)
     if not promo: return await callback.answer("Ошибка", show_alert=True)
     if callback.from_user.id in promo.get("used_by", []): return await callback.answer("Уже использован", show_alert=True)
-    if len(promo.get("used_by", [])) >= promo.get("activations", 0): return await callback.answer("Лимит исчерпан", show_alert=True)
-    promo.setdefault("used_by", []).append(callback.from_user.id)
-    reward_text = _apply_promo_reward(callback.from_user.id, promo)
+    if len(promo.get("used_by", [])) >= promo.get("activations", 0): return await callback.answer("активации промокода исчерпаны/промокод истек⛔", show_alert=True)
+    reward_text = _apply_promo_reward(callback.from_user.id, code, promo)
     save_state()
     await callback.message.edit_text(f"🎉 Промокод активирован! Начислено: {reward_text}.", parse_mode=ParseMode.HTML); await callback.answer()
 
@@ -2432,7 +2855,27 @@ async def offadv_command(message: types.Message):
 
 @dp.callback_query(F.data == "adm_stats")
 async def adm_stats(callback: types.CallbackQuery):
-    await callback.message.answer(f"📊 Юзеров: {len(all_users)}\n💎 Premium: {len(user_premium)}\n👑 VIP: {len(user_vip)}\n⚡ Докуплено: {sum(user_extra_requests.values())}\n📸 Заявок: {stats['total_tiktok_requests']}"); await callback.answer()
+    promo_lines = []
+    if PROMOCODES:
+        promo_lines.append(f"\n\n🎟 <b>Промокоды ({len(PROMOCODES)}):</b>")
+        for c, p in PROMOCODES.items():
+            promo_lines.append(_format_promo_summary(c, p))
+    else:
+        promo_lines.append("\n\n🎟 <b>Промокоды:</b> пока не созданы")
+
+    text = (
+        f"📊 <b>Статистика бота</b>\n"
+        f"────────────────────────\n"
+        f"👥 Юзеров: <b>{len(all_users)}</b>\n"
+        f"💎 Premium: <b>{len(user_premium)}</b>\n"
+        f"👑 VIP: <b>{len(user_vip)}</b>\n"
+        f"⚡ Докуплено запросов: <b>{sum(user_extra_requests.values())}</b>\n"
+        f"📸 TikTok заявок: <b>{stats['total_tiktok_requests']}</b>"
+        + "\n".join(promo_lines)
+    )
+    for j in range(0, len(text), 4000):
+        await callback.message.answer(text[j:j+4000], parse_mode=ParseMode.HTML)
+    await callback.answer()
 
 @dp.callback_query(F.data == "adm_broadcast")
 async def adm_broadcast_start(callback: types.CallbackQuery, state: FSMContext):
