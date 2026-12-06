@@ -2526,7 +2526,8 @@ async def qr_acc_callback(callback: types.CallbackQuery):
     if not is_admin_mode(callback.from_user.id): return await callback.answer()
     acc_name = callback.data.replace("qr_acc_", "")
     await callback.answer()
-    await get_client(acc_name, message=callback.message, allow_qr=True)
+msg = callback.message.model_copy(update={"from_user": callback.from_user})
+    await get_client(acc_name, message=msg, allow_qr=True)
 
 @dp.callback_query(F.data.startswith("login_acc_"))
 async def login_acc_start(callback: types.CallbackQuery, state: FSMContext):
