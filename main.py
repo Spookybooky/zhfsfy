@@ -165,6 +165,9 @@ class TikTokApproveState(StatesGroup): waiting_for_req_amount = State()
 class EditMsgState(StatesGroup): waiting_for_text = State()
 class EvalState(StatesGroup): waiting_for_username = State()
 class PetState(StatesGroup): waiting_for_pet_username = State()
+class RevokeAccessState(StatesGroup):
+    waiting_for_user_id = State()
+    waiting_for_req_amount = State()
 
 def get_session_base_path(acc_name: str) -> str:
     return os.path.join("/data", "main_belarus_1_session" if acc_name == "main" else f"session_{acc_name}")
@@ -313,7 +316,9 @@ def apply_discount_to_stars(base_stars: int, percent: int) -> int:
         return 0
     if percent <= 0:
         return base_stars
-    discounted = math.ceil(base_stars * (100 - percent) / 100.0)
+    discounted = int(base_stars * (100 - percent) / 100.0)
+    if discounted >= base_stars and base_stars > 1:
+        discounted = base_stars - 1
     return max(1, discounted)
 
 def consume_user_discount(user_id: int, target: str):
@@ -566,14 +571,38 @@ def get_topup_keyboard(user_id: int | None = None):
     builder.adjust(1)
     return builder.as_markup()
 
-def _build_readable_nick(target_length: int, with_digits: bool = False) -> str:
+VIP_SHORT_ROOTS_5 = [
+    "nova", "aura", "vibe", "flux", "apex", "zeno", "kairo", "luxe", "onyx",
+    "jade", "myth", "echo", "void", "zeal", "neon", "mist", "vale", "star",
+    "moon", "dark", "gold", "wolf", "lion", "king", "soul", "mind", "fire",
+    "aero", "alto", "arch", "atom", "axis", "bold", "calm", "byte", "code",
+    "sync", "node", "glow", "halo", "opal", "ruby", "sage", "silk", "snow"
+]
+
+def _build_readable_nick(target_length: int, with_digits: bool = False, vip_bonus: bool = False) -> str:
     vowels = "aeiou"
     consonants = "bcdfghklmnprstvwyz"
+    if vip_bonus and target_length in (5, 6, 7) and random.random() < 0.72:
+        root = random.choice(VIP_SHORT_ROOTS_5 if target_length == 5 else (LONG_NICK_WORDS_4 + LONG_NICK_WORDS_5))
+        if len(root) == target_length and not with_digits:
+            return root
+        if len(root) < target_length:
+            rem = target_length - len(root)
+            if with_digits and random.random() < 0.45:
+                suffix = "".join(str(random.randint(1, 9)) for _ in range(rem))
+                return f"{root}{suffix}"
+            suffix_chars = []
+            for i in range(rem):
+                pool = vowels if (i % 2 == 0) else consonants
+                suffix_chars.append(random.choice(pool))
+            return f"{root}{''.join(suffix_chars)}"
+
     chars = []
-    start_vowel = random.random() < 0.35
+    start_vowel = random.random() < (0.45 if vip_bonus else 0.30)
+    chaos_prob = 0.04 if vip_bonus else 0.22
     for i in range(target_length):
         is_v_pos = (i % 2 == 1) if not start_vowel else (i % 2 == 0)
-        if random.random() < 0.16:
+        if random.random() < chaos_prob:
             is_v_pos = not is_v_pos
         pool = vowels if is_v_pos else consonants
         ch = random.choice(pool)
@@ -581,7 +610,7 @@ def _build_readable_nick(target_length: int, with_digits: bool = False) -> str:
             alt_pool = consonants if is_v_pos else vowels
             ch = random.choice(alt_pool)
         chars.append(ch)
-    if with_digits and target_length >= 6 and random.random() < 0.35:
+    if with_digits and target_length >= 5 and random.random() < 0.35:
         chars[-1] = str(random.randint(1, 9))
     return "".join(chars)
 
@@ -669,8 +698,11 @@ _LONG_WORDS_BY_LEN = {
     8: LONG_NICK_WORDS_8,
 }
 
-def _build_long_word_nick(target_length: int, with_digits: bool = False) -> str:
-    """Генерирует осмысленный и легко читаемый ник длиной 10-12 символов из реальных слов/корней."""
+def _build_long_word_nick(target_length: int, with_digits: bool = False, vip_bonus: bool = False) -> str:
+    """Генерирует ник длиной 10-12 символов; для VIP использует цельные слова/корни, для обычных чаще слоговую генерацию."""
+    if not vip_bonus and random.random() < 0.65:
+        return _build_readable_nick(target_length, with_digits, vip_bonus=False)
+
     digit_suffix = ""
     effective_len = target_length
     if with_digits and random.random() < 0.45:
@@ -678,7 +710,6 @@ def _build_long_word_nick(target_length: int, with_digits: bool = False) -> str:
         digit_suffix = "".join(str(random.randint(0, 9)) for _ in range(d_len))
         effective_len = target_length - d_len
 
-    # Собираем 2 слова точной суммарной длины effective_len (например: 5+5=10, 6+4=10, 6+5=11, 7+4=11, 6+6=12, 7+5=12, 8+4=12)
     valid_pairs = []
     for l1 in range(3, 9):
         l2 = effective_len - l1
@@ -695,24 +726,22 @@ def _build_long_word_nick(target_length: int, with_digits: bool = False) -> str:
         if len(nick) == target_length:
             return nick
 
-    # Запасной вариант из 3 коротких слов (например 3+4+4=11, 4+4+4=12, 3+3+4=10)
     for _ in range(15):
         parts = [random.choice(_LONG_WORDS_BY_LEN[random.choice([3, 4])]) for _ in range(3)]
         joined = "".join(parts)
         if len(joined) == effective_len:
             return f"{joined}{digit_suffix}"
 
-    return _build_readable_nick(target_length, with_digits)
+    return _build_readable_nick(target_length, with_digits, vip_bonus=vip_bonus)
 
 def generate_username_by_luck(target_length: int, vip_bonus: bool, with_digits: bool = False) -> str:
     target_length = max(5, target_length)
+    if vip_bonus:
+        return _build_readable_nick(target_length, with_digits, vip_bonus=True)
     vowels = "aeiouy"
     consonants = "bcdfghjklmnpqrstvwxz"
-    if random.random() < (0.35 if vip_bonus else 0.05):
-        chars = vowels * 2 + consonants
-        name = "".join(random.choices(chars, k=target_length))
-        if with_digits and random.random() < 0.3: name = name[:-1] + str(random.randint(0, 9))
-        return name
+    if random.random() < 0.12:
+        return _build_readable_nick(target_length, with_digits, vip_bonus=False)
     chars = vowels + consonants * 4 + ("0123456789" if with_digits else "")
     return "".join(random.choices(chars, k=target_length))
 
@@ -724,13 +753,13 @@ def generate_nick_batch(count: int, length_mode: str, with_digits: bool, is_admi
         L = max(5, random.choice(lengths))
         if length_mode == "len_5":
             if is_admin_user:
-                nick = "".join(random.choices("aeiouybcdfghjklmnpqrstvwxz", k=L))
+                nick = _build_readable_nick(L, with_digits, vip_bonus=True)
             else:
                 nick = generate_username_by_luck(L, is_vip_user, with_digits)
         elif L in (10, 11, 12):
-            nick = _build_long_word_nick(L, with_digits)
+            nick = _build_long_word_nick(L, with_digits, vip_bonus=is_vip_user)
         elif L in (6, 7):
-            nick = _build_readable_nick(L, with_digits)
+            nick = _build_readable_nick(L, with_digits, vip_bonus=is_vip_user)
         else:
             nick = generate_username_by_luck(L, is_vip_user, with_digits)
         if len(nick) >= 5 and nick not in seen:
@@ -1382,7 +1411,8 @@ async def run_generation_for_user(message: types.Message, count_to_request: int,
                     score, details = await evaluate_username(nick)
                     gram_price = estimate_gram_price(nick, score)
                     final_msg += f"⭐ <b>@{nick}</b> — Оценка: {score}/10 (~{gram_price} GRAM)\n<i>{details}</i>\n\n"
-            final_msg += "\n📋 <b>Лог:</b>\n" + "\n".join(all_results)
+            if length_mode != "len_9_12":
+                final_msg += "\n📋 <b>Лог:</b>\n" + "\n".join(all_results)
             for j in range(0, len(final_msg), 4000):
                 try:
                     await message.answer(final_msg[j:j+4000], parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(user_id))
@@ -1887,7 +1917,7 @@ async def process_tiktok_group(user_id: int, message: types.Message, state: FSMC
     builder_ch.button(text="✅ Разрешить", callback_data=f"approve_tk_{user_id}")
     builder_ch.button(text="❌ Отклонить", callback_data=f"reject_tk_{user_id}")
     try:
-        await bot.send_message(LOG_CHANNEL_ID, "Получена новая заявка", reply_markup=builder_ch.as_markup(), parse_mode=ParseMode.HTML)
+        await bot.send_message(LOG_CHANNEL_ID, f"📩 <b>Новая заявка на проверку</b>\n👤 Пользователь: {user_link} (<code>{user_id}</code>)", reply_markup=builder_ch.as_markup(), parse_mode=ParseMode.HTML)
     except Exception:
         pass
     await state.clear()
@@ -1959,7 +1989,7 @@ async def approve_tk(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id): return
     user_id = int(callback.data.split("_")[2])
     admin_id = callback.from_user.id
-    await callback.message.edit_text("Заявка одобрена")
+    await callback.message.edit_text(f"✅ <b>Заявка одобрена!</b>\n👤 Пользователь: <code>{user_id}</code>\n🛡 Проверил: {callback.from_user.mention_html()}", parse_mode=ParseMode.HTML)
     try:
         pm_state = FSMContext(storage=dp.storage, key=StorageKey(bot_id=bot.id, chat_id=admin_id, user_id=admin_id))
         await pm_state.update_data(target_user=user_id, apply_immediately=True)
@@ -1982,7 +2012,7 @@ async def approve_tk(callback: types.CallbackQuery):
 async def reject_tk(callback: types.CallbackQuery):
     if not is_admin(callback.from_user.id): return
     user_id = int(callback.data.split("_")[2])
-    await callback.message.edit_text("Заявка отклонена")
+    await callback.message.edit_text(f"❌ <b>Заявка отклонена</b>\n👤 Пользователь: <code>{user_id}</code>\n🛡 Проверил: {callback.from_user.mention_html()}", parse_mode=ParseMode.HTML)
     try: await bot.send_message(user_id, "❌ <b>Заявка отклонена.</b>", parse_mode=ParseMode.HTML)
     except Exception: pass
     await callback.answer("Отклонено!")
@@ -2180,6 +2210,7 @@ async def show_admin_panel(m: types.Message, state: FSMContext):
     builder.button(text="⚙️ Приложение (аккаунты)", callback_data="adm_app")
     builder.button(text="💎 Выдать Premium", callback_data="adm_grant_premium")
     builder.button(text="👑 Выдать VIP", callback_data="adm_grant_vip")
+    builder.button(text="➖ Забрать статус / запросы", callback_data="adm_revoke_menu")
     builder.button(text="📢 Рассылка", callback_data="adm_broadcast")
     builder.button(text="🚫 Бан / Разбан", callback_data="adm_ban_menu")
     builder.button(text="👤 Режим пользователя", callback_data="adm_user_mode")
@@ -2328,6 +2359,115 @@ async def adm_grant_status_dur_msg(m: types.Message, state: FSMContext):
         return await m.answer("⚠️ Введи количество дней числом (например, 7 или 0 — навсегда):")
     days = int(txt)
     await _finish_grant_status(m, m.from_user.id, state, days if days > 0 else None)
+
+@dp.callback_query(F.data == "adm_revoke_menu")
+async def adm_revoke_menu(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin_mode(callback.from_user.id): return await callback.answer()
+    builder = InlineKeyboardBuilder()
+    builder.button(text="⚡ Забрать запросы", callback_data="adm_revoke_requests")
+    builder.button(text="💎 Забрать Premium", callback_data="adm_revoke_premium")
+    builder.button(text="👑 Забрать VIP", callback_data="adm_revoke_vip")
+    builder.adjust(1)
+    await callback.message.answer("➖ <b>Что забрать у пользователя?</b>", reply_markup=builder.as_markup(), parse_mode=ParseMode.HTML)
+    await callback.answer()
+
+@dp.callback_query(F.data.in_({"adm_revoke_requests", "adm_revoke_premium", "adm_revoke_vip"}))
+async def adm_revoke_start(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin_mode(callback.from_user.id): return await callback.answer()
+    rtype = callback.data.replace("adm_revoke_", "")
+    labels = {"requests": "⚡ Запросы", "premium": "💎 Premium", "vip": "👑 VIP"}
+    await state.update_data(revoke_type=rtype)
+    await state.set_state(RevokeAccessState.waiting_for_user_id)
+    await callback.message.answer(
+        f"➖ Снятие: <b>{labels[rtype]}</b>\n\nВведи <b>ID пользователя</b> (или /cancel):",
+        parse_mode=ParseMode.HTML
+    )
+    await callback.answer()
+
+@dp.message(RevokeAccessState.waiting_for_user_id)
+async def adm_revoke_user(m: types.Message, state: FSMContext):
+    if not is_admin_mode(m.from_user.id): return
+    if not m.text:
+        return await m.answer("⚠️ Введи числовой ID пользователя (или /cancel):")
+    txt = m.text.strip()
+    if txt == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    if not txt.isdigit():
+        return await m.answer("⚠️ ID должен состоять из цифр. Попробуй ещё раз:")
+
+    target_id = int(txt)
+    data = await state.get_data()
+    rtype = data.get("revoke_type")
+
+    if rtype == "premium":
+        user_premium.discard(target_id)
+        user_premium_until.pop(target_id, None)
+        save_state()
+        await state.clear()
+        await m.answer(f"✅ У пользователя <code>{target_id}</code> забран статус <b>💎 Premium</b>.", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+        try: await bot.send_message(target_id, "ℹ️ Администратор отозвал твой статус <b>💎 Premium</b>.", parse_mode=ParseMode.HTML)
+        except Exception: pass
+    elif rtype == "vip":
+        user_vip.discard(target_id)
+        user_vip_until.pop(target_id, None)
+        user_premium.discard(target_id)
+        user_premium_until.pop(target_id, None)
+        save_state()
+        await state.clear()
+        await m.answer(f"✅ У пользователя <code>{target_id}</code> забран статус <b>👑 VIP</b>.", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+        try: await bot.send_message(target_id, "ℹ️ Администратор отозвал твой статус <b>👑 VIP</b>.", parse_mode=ParseMode.HTML)
+        except Exception: pass
+    else:
+        cur_extra = user_extra_requests.get(target_id, 0)
+        cur_left = get_requests_left(target_id)
+        await state.update_data(revoke_target_id=target_id)
+        await state.set_state(RevokeAccessState.waiting_for_req_amount)
+        await m.answer(
+            f"👤 Пользователь: <code>{target_id}</code>\n"
+            f"• Доп. запросов: <b>{cur_extra}</b> (всего доступно: <b>{cur_left}</b>)\n\n"
+            f"Введи количество запросов, которое нужно забрать (или <code>all</code>, чтобы обнулить все):",
+            parse_mode=ParseMode.HTML
+        )
+
+@dp.message(RevokeAccessState.waiting_for_req_amount)
+async def adm_revoke_req_amount(m: types.Message, state: FSMContext):
+    if not is_admin_mode(m.from_user.id): return
+    if not m.text:
+        return await m.answer("⚠️ Введи число запросов или all:")
+    txt = m.text.strip().lower()
+    if txt == "/cancel":
+        await state.clear()
+        return await m.answer("Отменено.", reply_markup=get_main_keyboard(m.from_user.id))
+    data = await state.get_data()
+    target_id = data.get("revoke_target_id")
+    if not target_id:
+        await state.clear()
+        return
+
+    if txt == "all":
+        user_extra_requests[target_id] = 0
+        user_daily_usage[target_id] = {"reset_time": datetime.now().isoformat(), "used": get_daily_limit(target_id)}
+        removed_label = "все доступные запросы"
+    elif txt.isdigit() and int(txt) > 0:
+        amt = int(txt)
+        cur_extra = user_extra_requests.get(target_id, 0)
+        if cur_extra >= amt:
+            user_extra_requests[target_id] = cur_extra - amt
+        else:
+            rem = amt - cur_extra
+            user_extra_requests[target_id] = 0
+            used_now = get_daily_usage(target_id)
+            user_daily_usage[target_id]["used"] = min(get_daily_limit(target_id), used_now + rem)
+        removed_label = f"<b>{amt}</b> запросов"
+    else:
+        return await m.answer("⚠️ Введи положительное число или <code>all</code>:", parse_mode=ParseMode.HTML)
+
+    save_state()
+    await state.clear()
+    await m.answer(f"✅ У пользователя <code>{target_id}</code> списано: {removed_label}.", parse_mode=ParseMode.HTML, reply_markup=get_main_keyboard(m.from_user.id))
+    try: await bot.send_message(target_id, f"ℹ️ Администратор списал у тебя {removed_label}.", parse_mode=ParseMode.HTML)
+    except Exception: pass
 
 @dp.callback_query(F.data == "adm_export_b64")
 async def adm_export_b64(callback: types.CallbackQuery):
